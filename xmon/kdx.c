@@ -30,6 +30,9 @@
 #include <linux/dcache.h>
 #include <linux/jiffies.h>
 #include <linux/uidgid.h>
+#include <linux/input.h>
+#include <linux/input/mt.h>
+#include <linux/bitops.h>
 
 #include "kdx.h"
 
@@ -1004,6 +1007,212 @@ bone_map_ready:
 	return 0;
 }
 
+/* ------------------------- touchscreen injection ------------------------- */
+
+/*
+ * Register a passive input handler so we can obtain an input_handle for the
+ * real touchscreen.  Injected events go through the existing input device and
+ * Android InputReader; no new /dev/input node is created.
+ */
+static DEFINE_MUTEX(kdx_touch_lock);
+static struct input_handle *kdx_touch_handle;
+static struct input_dev *kdx_touch_dev;
+static int kdx_touch_slot = -1;
+static int kdx_touch_tracking = 20000;
+static bool kdx_touch_down;
+static bool kdx_touch_handler_registered;
+
+static bool kdx_is_touchscreen(struct input_dev *dev)
+{
+	if (!test_bit(EV_ABS, dev->evbit))
+		return false;
+	if (!test_bit(ABS_MT_POSITION_X, dev->absbit) ||
+	    !test_bit(ABS_MT_POSITION_Y, dev->absbit) ||
+	    !test_bit(ABS_MT_TRACKING_ID, dev->absbit))
+		return false;
+	if (!test_bit(INPUT_PROP_DIRECT, dev->propbit))
+		return false;
+	if (input_abs_get_max(dev, ABS_MT_POSITION_X) <=
+	    input_abs_get_min(dev, ABS_MT_POSITION_X))
+		return false;
+	if (input_abs_get_max(dev, ABS_MT_POSITION_Y) <=
+	    input_abs_get_min(dev, ABS_MT_POSITION_Y))
+		return false;
+	return true;
+}
+
+static int kdx_touch_connect(struct input_handler *handler,
+			     struct input_dev *dev,
+			     const struct input_device_id *id)
+{
+	struct input_handle *h;
+	int err;
+
+	if (!kdx_is_touchscreen(dev))
+		return -ENODEV;
+
+	mutex_lock(&kdx_touch_lock);
+	if (kdx_touch_handle) {
+		mutex_unlock(&kdx_touch_lock);
+		return -EBUSY;
+	}
+	h = kzalloc(sizeof(*h), GFP_KERNEL);
+	if (!h) {
+		mutex_unlock(&kdx_touch_lock);
+		return -ENOMEM;
+	}
+	h->dev = dev;
+	h->handler = handler;
+	h->name = "kdx_touch";
+	err = input_register_handle(h);
+	if (err) {
+		kfree(h);
+		mutex_unlock(&kdx_touch_lock);
+		return err;
+	}
+	err = input_open_device(h);
+	if (err) {
+		input_unregister_handle(h);
+		kfree(h);
+		mutex_unlock(&kdx_touch_lock);
+		return err;
+	}
+	kdx_touch_handle = h;
+	kdx_touch_dev = dev;
+	kdx_touch_down = false;
+	kdx_touch_slot = -1;
+	mutex_unlock(&kdx_touch_lock);
+	return 0;
+}
+
+static void kdx_touch_disconnect(struct input_handle *handle)
+{
+	mutex_lock(&kdx_touch_lock);
+	if (kdx_touch_handle == handle) {
+		kdx_touch_handle = NULL;
+		kdx_touch_dev = NULL;
+		kdx_touch_down = false;
+		kdx_touch_slot = -1;
+	}
+	mutex_unlock(&kdx_touch_lock);
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+static const struct input_device_id kdx_touch_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_ABSBIT,
+		.evbit = { BIT_MASK(EV_ABS) },
+		.absbit = {
+			[BIT_WORD(ABS_MT_POSITION_X)] = BIT_MASK(ABS_MT_POSITION_X),
+		},
+	},
+	{ },
+};
+
+static struct input_handler kdx_touch_handler = {
+	.connect = kdx_touch_connect,
+	.disconnect = kdx_touch_disconnect,
+	.name = "kdx_touch",
+	.id_table = kdx_touch_ids,
+};
+
+static int kdx_touch_raw(struct input_dev *dev, int code, u32 norm, int *out)
+{
+	int mn = input_abs_get_min(dev, code);
+	int mx = input_abs_get_max(dev, code);
+	u32 span;
+
+	if (mx <= mn)
+		return -EINVAL;
+	if (norm > 65535u)
+		norm = 65535u;
+	span = (u32)(mx - mn);
+	*out = mn + (int)(((u64)norm * (u64)span) / 65535ULL);
+	return 0;
+}
+
+static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y)
+{
+	struct input_dev *dev = h->dev;
+	int rawx = 0, rawy = 0;
+	int pressure_max;
+
+	if (action == 1) {
+		int max_slot;
+		int slot;
+
+		if (kdx_touch_down && kdx_touch_slot >= 0) {
+			input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
+			input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
+			input_inject_event(h, EV_SYN, SYN_REPORT, 0);
+			kdx_touch_down = false;
+		}
+		if (kdx_touch_raw(dev, ABS_MT_POSITION_X, x, &rawx) ||
+		    kdx_touch_raw(dev, ABS_MT_POSITION_Y, y, &rawy))
+			return;
+		max_slot = test_bit(ABS_MT_SLOT, dev->absbit) ?
+			input_abs_get_max(dev, ABS_MT_SLOT) : 0;
+		slot = max_slot > 0 ? max_slot : 0;
+		kdx_touch_slot = slot;
+		kdx_touch_tracking++;
+		if (kdx_touch_tracking > 32000 || kdx_touch_tracking < 20000)
+			kdx_touch_tracking = 20000;
+		input_inject_event(h, EV_ABS, ABS_MT_SLOT, slot);
+		input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, kdx_touch_tracking);
+		input_inject_event(h, EV_ABS, ABS_MT_POSITION_X, rawx);
+		input_inject_event(h, EV_ABS, ABS_MT_POSITION_Y, rawy);
+		pressure_max = test_bit(ABS_MT_PRESSURE, dev->absbit) ?
+			input_abs_get_max(dev, ABS_MT_PRESSURE) : 0;
+		if (pressure_max > 0)
+			input_inject_event(h, EV_ABS, ABS_MT_PRESSURE,
+					   pressure_max / 2 > 0 ? pressure_max / 2 : pressure_max);
+		if (test_bit(ABS_MT_TOUCH_MAJOR, dev->absbit)) {
+			int major = input_abs_get_max(dev, ABS_MT_TOUCH_MAJOR);
+			if (major > 0)
+				input_inject_event(h, EV_ABS, ABS_MT_TOUCH_MAJOR, major / 8 > 0 ? major / 8 : 1);
+		}
+		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
+		kdx_touch_down = true;
+		return;
+	}
+	if (action == 2) {
+		if (!kdx_touch_down || kdx_touch_slot < 0)
+			return;
+		if (kdx_touch_raw(dev, ABS_MT_POSITION_X, x, &rawx) ||
+		    kdx_touch_raw(dev, ABS_MT_POSITION_Y, y, &rawy))
+			return;
+		input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
+		input_inject_event(h, EV_ABS, ABS_MT_POSITION_X, rawx);
+		input_inject_event(h, EV_ABS, ABS_MT_POSITION_Y, rawy);
+		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
+		return;
+	}
+	if (action == 3) {
+		if (!kdx_touch_down || kdx_touch_slot < 0)
+			return;
+		input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
+		input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
+		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
+		kdx_touch_down = false;
+	}
+}
+
+static int kdx_touch_inject(struct kdx_touch_req *rq)
+{
+	int ret = 0;
+
+	mutex_lock(&kdx_touch_lock);
+	if (!kdx_touch_handle || !kdx_touch_dev) {
+		ret = -ENODEV;
+	} else {
+		kdx_touch_emit(kdx_touch_handle, rq->action, rq->x, rq->y);
+	}
+	mutex_unlock(&kdx_touch_lock);
+	return ret;
+}
+
 /* -------------------- autonomous target / device node -------------------- */
 
 /*
@@ -1337,6 +1546,13 @@ static long kdx_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		kfree(rq);
 		return ret;
 	}
+	case KDX_TOUCH: {
+		struct kdx_touch_req rq;
+
+		if (copy_from_user(&rq, u, sizeof(rq)))
+			return -EFAULT;
+		return kdx_touch_inject(&rq);
+	}
 	default:
 		return -ENOTTY;
 	}
@@ -1376,11 +1592,21 @@ static int __init kdx_init(void)
 		unregister_chrdev(kdx_major, KDX_DEV_NAME);
 		return ret;
 	}
+	ret = input_register_handler(&kdx_touch_handler);
+	if (ret) {
+		pr_warn("kdx: touch handler registration failed: %d\n", ret);
+	} else {
+		kdx_touch_handler_registered = true;
+	}
 	return 0;
 }
 
 static void __exit kdx_exit(void)
 {
+	if (kdx_touch_handler_registered) {
+		input_unregister_handler(&kdx_touch_handler);
+		kdx_touch_handler_registered = false;
+	}
 	if (kdx_device)
 		device_destroy(kdx_class, MKDEV(kdx_major, 0));
 	if (kdx_class)
