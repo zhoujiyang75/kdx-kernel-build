@@ -1035,6 +1035,10 @@ static bool kdx_touch_active;
 static atomic_t kdx_touch_injecting = ATOMIC_INIT(0);
 static bool kdx_real_touch;
 static bool kdx_btn_down;
+/* BTN_TOUCH is a device-wide key.  A real finger can therefore emit an UP
+ * while our synthetic slot is still active; the next move must start a fresh
+ * tracking stream so Android does not discard the synthetic pointer. */
+static bool kdx_touch_needs_reanchor;
 static bool kdx_real_slot_active[10];
 static int kdx_real_slot_x[10];
 static int kdx_real_slot_y[10];
@@ -1101,6 +1105,12 @@ static int kdx_touch_connect(struct input_handler *handler,
 	kdx_touch_dev = dev;
 	kdx_touch_down = false;
 	kdx_touch_slot = -1;
+	kdx_touch_needs_reanchor = false;
+	kdx_real_touch = false;
+	kdx_btn_down = false;
+	kdx_real_touch_count = 0;
+	kdx_real_cur_slot = 0;
+	memset(kdx_real_slot_active, 0, sizeof(kdx_real_slot_active));
 	mutex_unlock(&kdx_touch_lock);
 	return 0;
 }
@@ -1113,6 +1123,11 @@ static void kdx_touch_disconnect(struct input_handle *handle)
 		kdx_touch_dev = NULL;
 		kdx_touch_down = false;
 		kdx_touch_slot = -1;
+		kdx_touch_needs_reanchor = false;
+		kdx_real_touch = false;
+		kdx_btn_down = false;
+		kdx_real_touch_count = 0;
+		memset(kdx_real_slot_active, 0, sizeof(kdx_real_slot_active));
 	}
 	mutex_unlock(&kdx_touch_lock);
 	input_close_device(handle);
@@ -1141,6 +1156,8 @@ static void kdx_touch_event(struct input_handle *handle, unsigned int type,
 	if (atomic_read(&kdx_touch_injecting))
 		return;
 	if (type == EV_KEY && code == BTN_TOUCH) {
+		if (!value && kdx_touch_down)
+			kdx_touch_needs_reanchor = true;
 		kdx_real_touch = value != 0;
 		kdx_btn_down = value != 0;
 	} else if (type == EV_ABS) {
@@ -1240,6 +1257,30 @@ static int kdx_touch_map_xy(struct input_dev *dev, u32 x, u32 y, u32 rotation,
 	return 0;
 }
 
+/* Pick a slot that is not occupied by a real finger.  The old implementation
+ * always used the last slot, which aliases a real finger when that slot is in
+ * use and makes the synthetic pointer disappear from Android's slot state. */
+static int kdx_touch_pick_slot(struct input_dev *dev)
+{
+	int max_slot = 0;
+	int i;
+
+	if (test_bit(ABS_MT_SLOT, dev->absbit)) {
+		max_slot = input_abs_get_max(dev, ABS_MT_SLOT);
+		if (max_slot < 0)
+			max_slot = 0;
+		if (max_slot > 9)
+			max_slot = 9;
+	}
+	for (i = max_slot; i >= 0; i--) {
+		if (i != kdx_touch_slot && !kdx_real_slot_active[i])
+			return i;
+	}
+	/* All slots are occupied.  There is no perfect choice, but preserving the
+	 * previous behaviour is preferable to dropping the request entirely. */
+	return max_slot;
+}
+
 static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y,
 			   u32 rotation)
 {
@@ -1249,7 +1290,6 @@ static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y,
 
 	atomic_set(&kdx_touch_injecting, 1);
 	if (action == 1) {
-		int max_slot;
 		int slot;
 
 		if (kdx_touch_down && kdx_touch_slot >= 0) {
@@ -1265,10 +1305,9 @@ static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y,
 		}
 		if (kdx_touch_map_xy(dev, x, y, rotation, &rawx, &rawy))
 			goto out;
-		max_slot = test_bit(ABS_MT_SLOT, dev->absbit) ?
-			input_abs_get_max(dev, ABS_MT_SLOT) : 0;
-		slot = max_slot > 0 ? max_slot : 0;
+		slot = kdx_touch_pick_slot(dev);
 		kdx_touch_slot = slot;
+		kdx_touch_needs_reanchor = false;
 		kdx_touch_tracking++;
 		if (kdx_touch_tracking > 32000 || kdx_touch_tracking < 20000)
 			kdx_touch_tracking = 20000;
@@ -1305,14 +1344,45 @@ static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y,
 			goto out;
 		if (kdx_touch_map_xy(dev, x, y, rotation, &rawx, &rawy))
 			goto out;
-		input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
-		input_inject_event(h, EV_ABS, ABS_MT_POSITION_X, rawx);
-		input_inject_event(h, EV_ABS, ABS_MT_POSITION_Y, rawy);
-		if (!kdx_real_touch && !kdx_btn_down) {
-			/* Re-assert touch if a real finger lifted while we stayed down. */
+		if (kdx_touch_needs_reanchor) {
+			/* Close the old slot in its own report.  A new tracking id and a
+			 * fresh BTN_TOUCH down in the following report re-enter Android's
+			 * gesture stream after a physical finger generated BTN_TOUCH UP. */
+			input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
+			input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
+			input_inject_event(h, EV_SYN, SYN_REPORT, 0);
+			kdx_touch_tracking++;
+			if (kdx_touch_tracking > 32000 || kdx_touch_tracking < 20000)
+				kdx_touch_tracking = 20000;
+			input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
+			input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, kdx_touch_tracking);
+			input_inject_event(h, EV_ABS, ABS_MT_POSITION_X, rawx);
+			input_inject_event(h, EV_ABS, ABS_MT_POSITION_Y, rawy);
+			pressure_max = test_bit(ABS_MT_PRESSURE, dev->absbit) ?
+				input_abs_get_max(dev, ABS_MT_PRESSURE) : 0;
+			if (pressure_max > 0)
+				input_inject_event(h, EV_ABS, ABS_MT_PRESSURE,
+						   pressure_max / 2 > 0 ? pressure_max / 2 : pressure_max);
+			if (test_bit(ABS_MT_TOUCH_MAJOR, dev->absbit)) {
+				int major = input_abs_get_max(dev, ABS_MT_TOUCH_MAJOR);
+				if (major > 0)
+					input_inject_event(h, EV_ABS, ABS_MT_TOUCH_MAJOR,
+							   major / 8 > 0 ? major / 8 : 1);
+			}
 			input_inject_event(h, EV_KEY, BTN_TOUCH, 1);
 			input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 1);
 			kdx_btn_down = true;
+			kdx_touch_needs_reanchor = false;
+		} else {
+			input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
+			input_inject_event(h, EV_ABS, ABS_MT_POSITION_X, rawx);
+			input_inject_event(h, EV_ABS, ABS_MT_POSITION_Y, rawy);
+			if (!kdx_real_touch && !kdx_btn_down) {
+				/* Re-assert touch if a real finger lifted while we stayed down. */
+				input_inject_event(h, EV_KEY, BTN_TOUCH, 1);
+				input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 1);
+				kdx_btn_down = true;
+			}
 		}
 		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
 		goto out;
@@ -1329,6 +1399,7 @@ static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y,
 		}
 		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
 		kdx_touch_down = false;
+		kdx_touch_needs_reanchor = false;
 	}
 out:
 	atomic_set(&kdx_touch_injecting, 0);
