@@ -43,6 +43,9 @@ struct kdx_frame {
     __u32 pad;
     __u32 firing;
     __u32 aiming;
+    __u32 real_touch;
+    __u32 real_x;
+    __u32 real_y;
     struct kdx_ent ent[KDX_MAX_ENT];
 };
 

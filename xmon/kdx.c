@@ -539,6 +539,9 @@ static int kdx_fill_frame(struct task_struct *t, struct kdx_frame *fr)
 		kdx_fstring(t, a + CHAR_PLAYERNAME, e->name, sizeof(e->name));
 		fr->count++;
 	}
+	fr->real_touch = kdx_real_touch_count;
+	fr->real_x = kdx_real_x;
+	fr->real_y = kdx_real_y;
 	return 0;
 }
 
@@ -1029,6 +1032,13 @@ static bool kdx_touch_active;
 static atomic_t kdx_touch_injecting = ATOMIC_INIT(0);
 static bool kdx_real_touch;
 static bool kdx_btn_down;
+static bool kdx_real_slot_active[10];
+static int kdx_real_slot_x[10];
+static int kdx_real_slot_y[10];
+static int kdx_real_cur_slot;
+static u32 kdx_real_touch_count;
+static u32 kdx_real_x;
+static u32 kdx_real_y;
 
 static bool kdx_is_touchscreen(struct input_dev *dev)
 {
@@ -1125,11 +1135,55 @@ static const struct input_device_id kdx_touch_ids[] = {
 static void kdx_touch_event(struct input_handle *handle, unsigned int type,
 			    unsigned int code, int value)
 {
+	struct input_dev *dev = handle->dev;
+	int i;
+
 	if (atomic_read(&kdx_touch_injecting))
 		return;
 	if (type == EV_KEY && code == BTN_TOUCH) {
 		kdx_real_touch = value != 0;
 		kdx_btn_down = value != 0;
+	} else if (type == EV_ABS) {
+		int slot = kdx_real_cur_slot;
+
+		if (slot < 0 || slot > 9)
+			slot = 0;
+		if (code == ABS_MT_SLOT) {
+			kdx_real_cur_slot = value >= 0 && value <= 9 ? value : 0;
+		} else if (code == ABS_MT_TRACKING_ID) {
+			kdx_real_slot_active[slot] = value >= 0;
+		} else if (code == ABS_MT_POSITION_X) {
+			kdx_real_slot_x[slot] = value;
+		} else if (code == ABS_MT_POSITION_Y) {
+			kdx_real_slot_y[slot] = value;
+		}
+	} else if (type == EV_SYN && code == SYN_REPORT) {
+		int first = -1;
+		u32 cnt = 0;
+
+		for (i = 0; i < 10; i++) {
+			if (kdx_real_slot_active[i]) {
+				if (first < 0)
+					first = i;
+				cnt++;
+			}
+		}
+		kdx_real_touch_count = cnt;
+		if (first >= 0 && dev) {
+			int maxx = input_abs_get_max(dev, ABS_MT_POSITION_X);
+			int maxy = input_abs_get_max(dev, ABS_MT_POSITION_Y);
+			int minx = input_abs_get_min(dev, ABS_MT_POSITION_X);
+			int miny = input_abs_get_min(dev, ABS_MT_POSITION_Y);
+			u32 rx = (u32)(kdx_real_slot_x[first] - minx);
+			u32 ry = (u32)(kdx_real_slot_y[first] - miny);
+
+			if (maxx > minx)
+				kdx_real_x = (u32)(((u64)rx * 65535ULL) /
+						   (u64)(maxx - minx));
+			if (maxy > miny)
+				kdx_real_y = (u32)(((u64)ry * 65535ULL) /
+						   (u64)(maxy - miny));
+		}
 	}
 }
 
