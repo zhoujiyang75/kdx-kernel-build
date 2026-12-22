@@ -152,6 +152,18 @@ struct kdx_touch_req {
     __u32 seq;
 };
 
+#define KDX_MAX_TOUCH_POINTS 10
+struct kdx_touch_point {
+    __u32 active;
+    __u32 x;
+    __u32 y;
+};
+struct kdx_touch_points {
+    __u32 count;
+    __u32 pad;
+    struct kdx_touch_point pt[KDX_MAX_TOUCH_POINTS];
+};
+
 /* Selected component-space skeleton joints for each live player pawn. */
 struct kdx_bone_ent {
     __u64 actor;
@@ -181,5 +193,6 @@ struct kdx_bone_frame {
 #define KDX_POLL_BONES   _IOR(KDX_IOC_MAGIC, 9, struct kdx_bone_frame)
 #define KDX_BONE_NAMES   _IOWR(KDX_IOC_MAGIC, 10, struct kdx_bone_names_req)
 #define KDX_TOUCH        _IOW(KDX_IOC_MAGIC, 11, struct kdx_touch_req)
+#define KDX_TOUCH_POINTS _IOR(KDX_IOC_MAGIC, 12, struct kdx_touch_points)
 
 #endif /* KDX_DIAG_UAPI_H */

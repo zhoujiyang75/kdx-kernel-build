@@ -1711,6 +1711,49 @@ static long kdx_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 		return kdx_touch_inject(&rq);
 	}
+	case KDX_TOUCH_POINTS: {
+		struct kdx_touch_points tp;
+		struct input_dev *dev;
+		int i;
+
+		memset(&tp, 0, sizeof(tp));
+		mutex_lock(&kdx_touch_lock);
+		dev = kdx_touch_dev;
+		if (dev) {
+			int minx = input_abs_get_min(dev, ABS_MT_POSITION_X);
+			int maxx = input_abs_get_max(dev, ABS_MT_POSITION_X);
+			int miny = input_abs_get_min(dev, ABS_MT_POSITION_Y);
+			int maxy = input_abs_get_max(dev, ABS_MT_POSITION_Y);
+
+			for (i = 0; i < 10 && tp.count < KDX_MAX_TOUCH_POINTS; i++) {
+				struct kdx_touch_point *p;
+
+				if (!kdx_real_slot_active[i])
+					continue;
+				p = &tp.pt[tp.count];
+				p->active = 1;
+				if (maxx > minx) {
+					int rx = kdx_real_slot_x[i] - minx;
+					if (rx < 0) rx = 0;
+					if (rx > maxx - minx) rx = maxx - minx;
+					p->x = (u32)(((u64)rx * 65535ULL) /
+						      (u64)(maxx - minx));
+				}
+				if (maxy > miny) {
+					int ry = kdx_real_slot_y[i] - miny;
+					if (ry < 0) ry = 0;
+					if (ry > maxy - miny) ry = maxy - miny;
+					p->y = (u32)(((u64)ry * 65535ULL) /
+						      (u64)(maxy - miny));
+				}
+				tp.count++;
+			}
+		}
+		mutex_unlock(&kdx_touch_lock);
+		if (copy_to_user(u, &tp, sizeof(tp)))
+			return -EFAULT;
+		return 0;
+	}
 	default:
 		return -ENOTTY;
 	}
