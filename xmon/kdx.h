@@ -1,4 +1,4 @@
-﻿/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef KDX_DIAG_UAPI_H
 #define KDX_DIAG_UAPI_H
 
@@ -137,6 +137,16 @@ struct kdx_bone_names_req {
     char name[KDX_MAX_BONE_NAMES][KDX_BONE_NAME_LEN];
 };
 
+/* Kernel-side touch injection into the real touchscreen input device.
+ * x/y are normalized 0..65535. action: 1=down, 2=move, 3=up. */
+struct kdx_touch_req {
+    __u32 action;
+    __u32 x;
+    __u32 y;
+    __u32 rotation;
+    __u32 seq;
+};
+
 /* Selected component-space skeleton joints for each live player pawn. */
 struct kdx_bone_ent {
     __u64 actor;
@@ -165,5 +175,6 @@ struct kdx_bone_frame {
 #define KDX_READ         _IOWR(KDX_IOC_MAGIC, 8, struct kdx_read_req)
 #define KDX_POLL_BONES   _IOR(KDX_IOC_MAGIC, 9, struct kdx_bone_frame)
 #define KDX_BONE_NAMES   _IOWR(KDX_IOC_MAGIC, 10, struct kdx_bone_names_req)
+#define KDX_TOUCH        _IOW(KDX_IOC_MAGIC, 11, struct kdx_touch_req)
 
 #endif /* KDX_DIAG_UAPI_H */
