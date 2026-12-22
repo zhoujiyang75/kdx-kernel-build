@@ -463,6 +463,9 @@ static int kdx_fill_frame(struct task_struct *t, struct kdx_frame *fr)
 
 		if (!kdx_s32(t, pawn + CHAR_TEAMID, &team))
 			kdx_lteam = team;
+		/* Weapon state candidates (reference layout: firing +0x14f8, aiming +0x1e30). */
+		kdx_u32(t, pawn + 0x14f8u, &fr->firing);
+		kdx_u32(t, pawn + 0x1e30u, &fr->aiming);
 	} else {
 		kdx_lteam = -1;
 	}

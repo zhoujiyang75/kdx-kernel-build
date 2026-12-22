@@ -41,6 +41,8 @@ struct kdx_frame {
     struct kdx_cam cam;
     __u32 count;
     __u32 pad;
+    __u32 firing;
+    __u32 aiming;
     struct kdx_ent ent[KDX_MAX_ENT];
 };
 
