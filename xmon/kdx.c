@@ -1021,6 +1021,9 @@ static int kdx_touch_slot = -1;
 static int kdx_touch_tracking = 20000;
 static bool kdx_touch_down;
 static bool kdx_touch_handler_registered;
+static atomic_t kdx_touch_injecting = ATOMIC_INIT(0);
+static bool kdx_real_touch;
+static bool kdx_btn_down;
 
 static bool kdx_is_touchscreen(struct input_dev *dev)
 {
@@ -1111,9 +1114,22 @@ static const struct input_device_id kdx_touch_ids[] = {
 	{ },
 };
 
+/* Observe real hardware touch state so synthetic BTN_TOUCH never lifts a real finger. */
+static void kdx_touch_event(struct input_handle *handle, unsigned int type,
+			    unsigned int code, int value)
+{
+	if (atomic_read(&kdx_touch_injecting))
+		return;
+	if (type == EV_KEY && code == BTN_TOUCH) {
+		kdx_real_touch = value != 0;
+		kdx_btn_down = value != 0;
+	}
+}
+
 static struct input_handler kdx_touch_handler = {
 	.connect = kdx_touch_connect,
 	.disconnect = kdx_touch_disconnect,
+	.event = kdx_touch_event,
 	.name = "kdx_touch",
 	.id_table = kdx_touch_ids,
 };
@@ -1139,6 +1155,7 @@ static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y)
 	int rawx = 0, rawy = 0;
 	int pressure_max;
 
+	atomic_set(&kdx_touch_injecting, 1);
 	if (action == 1) {
 		int max_slot;
 		int slot;
@@ -1146,12 +1163,17 @@ static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y)
 		if (kdx_touch_down && kdx_touch_slot >= 0) {
 			input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
 			input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
+			if (!kdx_real_touch) {
+				input_inject_event(h, EV_KEY, BTN_TOUCH, 0);
+				input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 0);
+				kdx_btn_down = false;
+			}
 			input_inject_event(h, EV_SYN, SYN_REPORT, 0);
 			kdx_touch_down = false;
 		}
 		if (kdx_touch_raw(dev, ABS_MT_POSITION_X, x, &rawx) ||
 		    kdx_touch_raw(dev, ABS_MT_POSITION_Y, y, &rawy))
-			return;
+			goto out;
 		max_slot = test_bit(ABS_MT_SLOT, dev->absbit) ?
 			input_abs_get_max(dev, ABS_MT_SLOT) : 0;
 		slot = max_slot > 0 ? max_slot : 0;
@@ -1173,30 +1195,53 @@ static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y)
 			if (major > 0)
 				input_inject_event(h, EV_ABS, ABS_MT_TOUCH_MAJOR, major / 8 > 0 ? major / 8 : 1);
 		}
+		/*
+		 * Multi-touch protocol B still needs BTN_TOUCH for Android
+		 * InputReader to classify the pointer as touching rather than
+		 * hovering.  A real finger may already hold BTN_TOUCH; sending
+		 * it again is harmless, and up only clears it when no real
+		 * finger is down.
+		 */
+		input_inject_event(h, EV_KEY, BTN_TOUCH, 1);
+		input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 1);
+		kdx_btn_down = true;
 		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
 		kdx_touch_down = true;
-		return;
+		goto out;
 	}
 	if (action == 2) {
 		if (!kdx_touch_down || kdx_touch_slot < 0)
-			return;
+			goto out;
 		if (kdx_touch_raw(dev, ABS_MT_POSITION_X, x, &rawx) ||
 		    kdx_touch_raw(dev, ABS_MT_POSITION_Y, y, &rawy))
-			return;
+			goto out;
 		input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
 		input_inject_event(h, EV_ABS, ABS_MT_POSITION_X, rawx);
 		input_inject_event(h, EV_ABS, ABS_MT_POSITION_Y, rawy);
+		if (!kdx_real_touch && !kdx_btn_down) {
+			/* Re-assert touch if a real finger lifted while we stayed down. */
+			input_inject_event(h, EV_KEY, BTN_TOUCH, 1);
+			input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 1);
+			kdx_btn_down = true;
+		}
 		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
-		return;
+		goto out;
 	}
 	if (action == 3) {
 		if (!kdx_touch_down || kdx_touch_slot < 0)
-			return;
+			goto out;
 		input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
 		input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
+		if (!kdx_real_touch) {
+			input_inject_event(h, EV_KEY, BTN_TOUCH, 0);
+			input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 0);
+			kdx_btn_down = false;
+		}
 		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
 		kdx_touch_down = false;
 	}
+out:
+	atomic_set(&kdx_touch_injecting, 0);
 }
 
 static int kdx_touch_inject(struct kdx_touch_req *rq)
