@@ -542,7 +542,10 @@ static int kdx_fill_frame(struct task_struct *t, struct kdx_frame *fr)
 		kdx_fstring(t, a + CHAR_PLAYERNAME, e->name, sizeof(e->name));
 		fr->count++;
 	}
-	fr->real_touch = kdx_real_touch_count;
+	/* Keep the device-wide BTN_TOUCH state in the poll header.  A held finger
+	 * can remain stationary for several frames without another slot event; the
+	 * slot count is then briefly zero even though BTN_TOUCH is still down. */
+	fr->real_touch = kdx_real_touch ? 1 : 0;
 	fr->real_x = kdx_real_x;
 	fr->real_y = kdx_real_y;
 	return 0;
