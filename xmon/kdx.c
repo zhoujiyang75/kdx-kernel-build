@@ -1263,6 +1263,7 @@ static int kdx_touch_map_xy(struct input_dev *dev, u32 x, u32 y, u32 rotation,
 static int kdx_touch_pick_slot(struct input_dev *dev)
 {
 	int max_slot = 0;
+	int current_free = -1;
 	int i;
 
 	if (test_bit(ABS_MT_SLOT, dev->absbit)) {
@@ -1273,9 +1274,14 @@ static int kdx_touch_pick_slot(struct input_dev *dev)
 			max_slot = 9;
 	}
 	for (i = max_slot; i >= 0; i--) {
-		if (i != kdx_touch_slot && !kdx_real_slot_active[i])
-			return i;
+		if (!kdx_real_slot_active[i]) {
+			if (i != kdx_touch_slot)
+				return i;
+			current_free = i;
+		}
 	}
+	if (current_free >= 0)
+		return current_free;
 	/* All slots are occupied.  There is no perfect choice, but preserving the
 	 * previous behaviour is preferable to dropping the request entirely. */
 	return max_slot;
