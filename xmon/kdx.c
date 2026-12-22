@@ -128,6 +128,9 @@ static u64 kdx_base;
 static u64 kdx_gnames;
 static u64 kdx_world;
 static u64 kdx_pl;
+static u32 kdx_real_touch_count;
+static u32 kdx_real_x;
+static u32 kdx_real_y;
 static u64 kdx_gs;
 static s32 kdx_lteam = -1;
 
@@ -1036,9 +1039,6 @@ static bool kdx_real_slot_active[10];
 static int kdx_real_slot_x[10];
 static int kdx_real_slot_y[10];
 static int kdx_real_cur_slot;
-static u32 kdx_real_touch_count;
-static u32 kdx_real_x;
-static u32 kdx_real_y;
 
 static bool kdx_is_touchscreen(struct input_dev *dev)
 {
