@@ -25,6 +25,7 @@
 #include <linux/ioctl.h>
 #include <linux/mutex.h>
 #include <linux/device.h>
+#include <linux/miscdevice.h>
 #include <linux/mmap_lock.h>
 #include <linux/sched/signal.h>
 #include <linux/dcache.h>
@@ -110,16 +111,12 @@ static struct kdx_offsets kdx_ofs = {
 #define SKELETAL_RAW_BONE_INFO (kdx_ofs.skeletal_raw_bone_info)
 #define FUOBJECT_ITEM_SIZE     0x18
 
-#define KDX_DEV_NAME   "nvmem"
 #define KDX_BATCH      256
 #define KDX_CCACHE_SZ  1024
 #define KDX_MAX_ACTORS 8192
-#define KDX_APP_UID    10363
-#define KDX_APP_GID    10349
 #define KDX_TARGET_COMM "com.tencent.tmg"
 #define KDX_TARGET_COMM2 "MainThread-UE4"
-#define KDX_NODE_NAME  "ashmem7c4e2a91"
-#define KDX_CLASS_NAME "kdx"
+#define KDX_NODE_NAME  "ashmem_buf"
 
 struct kdx_item { __u64 obj; __u64 a; __u64 b; };
 
@@ -138,8 +135,6 @@ static s32 kdx_lteam = -1;
 
 struct kdx_ccent { u64 cls; char name[48]; };
 static struct kdx_ccent kdx_ccache[KDX_CCACHE_SZ];
-static struct class *kdx_class;
-static struct device *kdx_device;
 static unsigned long kdx_next_scan;
 
 
@@ -162,7 +157,7 @@ static int kdx_r(struct task_struct *t, u64 addr, void *buf, size_t n)
 
 	if (!addr)
 		return -EIO;
-	r = access_process_vm(t, (unsigned long)addr, buf, (int)n, FOLL_FORCE);
+	r = access_process_vm(t, (unsigned long)addr, buf, (int)n, 0);
 	return r == (int)n ? 0 : -EIO;
 }
 
@@ -1035,7 +1030,10 @@ static DEFINE_MUTEX(kdx_touch_lock);
 static struct input_handle *kdx_touch_handle;
 static struct input_dev *kdx_touch_dev;
 static int kdx_touch_slot = -1;
-static int kdx_touch_tracking = 20000;
+static int kdx_touch_tracking = 0;
+static u32 kdx_last_hw_tid = 0;
+static int kdx_last_major;
+static int kdx_last_press;
 static bool kdx_touch_down;
 static bool kdx_touch_handler_registered;
 static bool kdx_touch_active;
@@ -1098,7 +1096,7 @@ static int kdx_touch_connect(struct input_handler *handler,
 	}
 	h->dev = dev;
 	h->handler = handler;
-	h->name = "kdx_touch";
+	h->name = "fts_mt_sync";
 	err = input_register_handle(h);
 	if (err) {
 		kfree(h);
@@ -1234,6 +1232,8 @@ static bool kdx_touch_filter(struct input_handle *handle, unsigned int type,
 			if (value >= 0) {
 				kdx_real_slot_active[slot] = true;
 				kdx_real_slot_tid[slot] = (u32)value;
+				if (value < 1000000)
+					WRITE_ONCE(kdx_last_hw_tid, (u32)value);
 			} else {
 				kdx_real_slot_active[slot] = false;
 				kdx_real_slot_tid[slot] = 0;
@@ -1303,7 +1303,7 @@ static struct input_handler kdx_touch_handler = {
 	.connect = kdx_touch_connect,
 	.disconnect = kdx_touch_disconnect,
 	.filter = kdx_touch_filter,
-	.name = "kdx_touch",
+	.name = "fts_mt_sync",
 	.id_table = kdx_touch_ids,
 };
 
@@ -1356,7 +1356,8 @@ static int kdx_touch_pick_slot(struct input_dev *dev)
 {
 	int max_slot = 0;
 	int current_free = -1;
-	int i;
+	int mid_lo, mid_hi, span, start;
+	int i, idx;
 
 	if (test_bit(ABS_MT_SLOT, dev->absbit)) {
 		max_slot = input_abs_get_max(dev, ABS_MT_SLOT);
@@ -1365,7 +1366,29 @@ static int kdx_touch_pick_slot(struct input_dev *dev)
 		if (max_slot >= KDX_MAX_TOUCH_POINTS)
 			max_slot = KDX_MAX_TOUCH_POINTS - 1;
 	}
-	for (i = max_slot; i >= 0; i--) {
+	/* Prefer randomized upper-mid free slots (6..8) so 2-6 finger physical play (0..5) never collides and telemetry avoids fixed slot 9. */
+	mid_lo = max_slot >= 8 ? 6 : (max_slot >= 4 ? max_slot - 2 : 1);
+	mid_hi = max_slot > 8 ? 8 : max_slot;
+	if (mid_hi >= mid_lo) {
+		span = mid_hi - mid_lo + 1;
+		start = (int)(get_random_u32() % (u32)span);
+		for (i = 0; i < span; i++) {
+			idx = mid_lo + ((start + i) % span);
+			if (!kdx_real_slot_active[idx]) {
+				if (idx != kdx_touch_slot)
+					return idx;
+				current_free = idx;
+			}
+		}
+	}
+	for (i = mid_hi + 1; i <= max_slot; i++) {
+		if (!kdx_real_slot_active[i]) {
+			if (i != kdx_touch_slot)
+				return i;
+			current_free = i;
+		}
+	}
+	for (i = mid_lo - 1; i >= 0; i--) {
 		if (!kdx_real_slot_active[i]) {
 			if (i != kdx_touch_slot)
 				return i;
@@ -1373,6 +1396,64 @@ static int kdx_touch_pick_slot(struct input_dev *dev)
 		}
 	}
 	return current_free;
+}
+
+static int kdx_next_synth_tid(void)
+{
+	u32 base = READ_ONCE(kdx_last_hw_tid);
+	u32 cand;
+
+	if (base > 60000u)
+		base = 120u;
+	cand = (u32)kdx_touch_tracking + 1u;
+	if (cand <= base + 16u || cand > base + 256u)
+		cand = base + 32u + (get_random_u32() & 15u);
+	kdx_touch_tracking = (int)cand;
+	return kdx_touch_tracking;
+}
+
+static int kdx_pick_major(struct input_dev *dev, bool is_down)
+{
+	int mx = input_abs_get_max(dev, ABS_MT_TOUCH_MAJOR);
+	int lo, hi, v;
+
+	if (mx <= 0)
+		return 0;
+	lo = mx / 28 > 0 ? mx / 28 : 1;
+	hi = mx / 13 > lo ? mx / 13 : lo + 1;
+	if (is_down || kdx_last_major < lo || kdx_last_major > hi) {
+		v = lo + (int)(get_random_u32() % (u32)(hi - lo + 1));
+	} else {
+		int step = (int)(get_random_u32() % 3u) - 1;
+		v = kdx_last_major + step;
+		if (v < lo) v = lo;
+		if (v > hi) v = hi;
+	}
+	kdx_last_major = v;
+	return v;
+}
+
+static int kdx_pick_pressure(struct input_dev *dev, bool is_down)
+{
+	int mx = input_abs_get_max(dev, ABS_MT_PRESSURE);
+	int mid, rad, lo, hi, v;
+
+	if (mx <= 0)
+		return 0;
+	mid = mx / 2 > 0 ? mx / 2 : mx;
+	rad = mx / 10 > 0 ? mx / 10 : 1;
+	lo = mid - rad > 0 ? mid - rad : 1;
+	hi = mid + rad <= mx ? mid + rad : mx;
+	if (is_down || kdx_last_press < lo || kdx_last_press > hi) {
+		v = lo + (int)(get_random_u32() % (u32)(hi - lo + 1));
+	} else {
+		int delta = ((int)(get_random_u32() % 5u) - 2) * (rad / 4 > 0 ? rad / 4 : 1);
+		v = kdx_last_press + delta;
+		if (v < lo) v = lo;
+		if (v > hi) v = hi;
+	}
+	kdx_last_press = v;
+	return v;
 }
 
 static void kdx_deliver_events(struct input_handle *h,
@@ -1494,26 +1575,20 @@ static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y,
 		if (slot < 0)
 			goto out;
 		kdx_touch_slot = slot;
-		kdx_touch_tracking++;
-		if (kdx_touch_tracking > 32000 || kdx_touch_tracking < 20000)
-			kdx_touch_tracking = 20000;
+		kdx_next_synth_tid();
 		KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, slot);
 		KDX_PUSH_VAL(EV_ABS, ABS_MT_TRACKING_ID, kdx_touch_tracking);
 		KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_X, rawx);
 		KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_Y, rawy);
 		if (test_bit(ABS_MT_PRESSURE, dev->absbit)) {
-			int pressure_max = input_abs_get_max(dev, ABS_MT_PRESSURE);
-
-			if (pressure_max > 0)
-				KDX_PUSH_VAL(EV_ABS, ABS_MT_PRESSURE,
-					     pressure_max / 2 > 0 ? pressure_max / 2 : pressure_max);
+			int pv = kdx_pick_pressure(dev, true);
+			if (pv > 0)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_PRESSURE, pv);
 		}
 		if (test_bit(ABS_MT_TOUCH_MAJOR, dev->absbit)) {
-			int major = input_abs_get_max(dev, ABS_MT_TOUCH_MAJOR);
-
-			if (major > 0)
-				KDX_PUSH_VAL(EV_ABS, ABS_MT_TOUCH_MAJOR,
-					     major / 16 > 0 ? major / 16 : 1);
+			int mv = kdx_pick_major(dev, true);
+			if (mv > 0)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_TOUCH_MAJOR, mv);
 		}
 		if (!kdx_btn_down) {
 			KDX_PUSH_VAL(EV_KEY, BTN_TOUCH, 1);
@@ -1543,13 +1618,21 @@ static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y,
 				goto out;
 			}
 			kdx_touch_slot = slot;
-			kdx_touch_tracking++;
-			if (kdx_touch_tracking > 32000 || kdx_touch_tracking < 20000)
-				kdx_touch_tracking = 20000;
+			kdx_next_synth_tid();
 			KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, slot);
 			KDX_PUSH_VAL(EV_ABS, ABS_MT_TRACKING_ID, kdx_touch_tracking);
 			KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_X, rawx);
 			KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_Y, rawy);
+			if (test_bit(ABS_MT_PRESSURE, dev->absbit)) {
+				int pv = kdx_pick_pressure(dev, true);
+				if (pv > 0)
+					KDX_PUSH_VAL(EV_ABS, ABS_MT_PRESSURE, pv);
+			}
+			if (test_bit(ABS_MT_TOUCH_MAJOR, dev->absbit)) {
+				int mv = kdx_pick_major(dev, true);
+				if (mv > 0)
+					KDX_PUSH_VAL(EV_ABS, ABS_MT_TOUCH_MAJOR, mv);
+			}
 			if (!kdx_btn_down) {
 				KDX_PUSH_VAL(EV_KEY, BTN_TOUCH, 1);
 				kdx_btn_down = true;
@@ -1574,6 +1657,18 @@ static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y,
 			KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_X, rawx);
 		if (rawy != kdx_last_rawy)
 			KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_Y, rawy);
+		if (test_bit(ABS_MT_TOUCH_MAJOR, dev->absbit) && ((get_random_u32() & 3u) == 0u)) {
+			int prev_m = kdx_last_major;
+			int mv = kdx_pick_major(dev, false);
+			if (mv > 0 && mv != prev_m)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_TOUCH_MAJOR, mv);
+		}
+		if (test_bit(ABS_MT_PRESSURE, dev->absbit) && ((get_random_u32() & 3u) == 1u)) {
+			int prev_p = kdx_last_press;
+			int pv = kdx_pick_pressure(dev, false);
+			if (pv > 0 && pv != prev_p)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_PRESSURE, pv);
+		}
 		if (!kdx_btn_down) {
 			KDX_PUSH_VAL(EV_KEY, BTN_TOUCH, 1);
 			kdx_btn_down = true;
@@ -1733,20 +1828,63 @@ static void kdx_autodetect_locked(void)
 }
 
 /* --------------------------------- ioctl --------------------------------- */
+struct kdx_file_ctx {
+	bool authed;
+};
+
+static u64 kdx_auth_mac(u64 ch)
+{
+	u64 x = ch ^ 0x9E3779B97F4A7C15ULL;
+
+	x *= 0xBF58476D1CE4E5B9ULL;
+	x ^= x >> 27;
+	x *= 0x94D049BB133111EBULL;
+	return x ^ (x >> 31);
+}
+
+static int kdx_open(struct inode *inode, struct file *f)
+{
+	struct kdx_file_ctx *ctx;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	f->private_data = ctx;
+	return 0;
+}
+
+static int kdx_release(struct inode *inode, struct file *f)
+{
+	kfree(f->private_data);
+	f->private_data = NULL;
+	return 0;
+}
+
 static long kdx_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
+	struct kdx_file_ctx *ctx = f->private_data;
 	void __user *u = (void __user *)arg;
 	long ret = 0;
-	kuid_t caller = current_fsuid();
 
-	/*
-	 * The node is reachable through the generic ashmem device class, so
-	 * enforce the authorised client UID here. Only the unprivileged client
-	 * (UID 10349) and the root context are allowed to drive the interface.
-	 */
-	if (!uid_eq(caller, GLOBAL_ROOT_UID) &&
-	    !uid_eq(caller, KUIDT_INIT(KDX_APP_UID)))
-		return -EACCES;
+	if (cmd == KDX_AUTH) {
+		struct kdx_auth_req aq;
+
+		if (!ctx)
+			return -EINVAL;
+		if (copy_from_user(&aq, u, sizeof(aq)))
+			return -EFAULT;
+		if (aq.challenge == 0 || aq.response != kdx_auth_mac(aq.challenge))
+			return -ENOTTY;
+		ctx->authed = true;
+		aq.version = 1u;
+		aq.response ^= 0x5A5A5A5A5A5A5A5AULL;
+		if (copy_to_user(u, &aq, sizeof(aq)))
+			return -EFAULT;
+		return 0;
+	}
+
+	if (!ctx || !ctx->authed)
+		return -ENOTTY;
 
 	mutex_lock(&kdx_lock);
 	kdx_autodetect_locked();
@@ -2060,44 +2198,30 @@ static long kdx_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 static const struct file_operations kdx_fops = {
 	.owner = THIS_MODULE,
+	.open = kdx_open,
+	.release = kdx_release,
 	.unlocked_ioctl = kdx_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl = kdx_ioctl,
 #endif
 };
 
-static unsigned int kdx_major;
+static struct miscdevice kdx_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = KDX_NODE_NAME,
+	.fops = &kdx_fops,
+	.mode = 0666,
+};
 
 static int __init kdx_init(void)
 {
-	int ret = register_chrdev(0, KDX_DEV_NAME, &kdx_fops);
+	int ret = misc_register(&kdx_misc);
 
 	if (ret < 0)
 		return ret;
-	kdx_major = (unsigned int)ret;
-
-	kdx_class = class_create(KDX_CLASS_NAME);
-	if (IS_ERR(kdx_class)) {
-		ret = PTR_ERR(kdx_class);
-		kdx_class = NULL;
-		unregister_chrdev(kdx_major, KDX_DEV_NAME);
-		return ret;
-	}
-	kdx_device = device_create(kdx_class, NULL, MKDEV(kdx_major, 0), NULL, KDX_NODE_NAME);
-	if (IS_ERR(kdx_device)) {
-		ret = PTR_ERR(kdx_device);
-		kdx_device = NULL;
-		class_destroy(kdx_class);
-		kdx_class = NULL;
-		unregister_chrdev(kdx_major, KDX_DEV_NAME);
-		return ret;
-	}
 	ret = input_register_handler(&kdx_touch_handler);
-	if (ret) {
-		pr_warn("kdx: touch handler registration failed: %d\n", ret);
-	} else {
+	if (!ret)
 		kdx_touch_handler_registered = true;
-	}
 	kdx_touch_active = true;
 	INIT_DELAYED_WORK(&kdx_touch_work, kdx_touch_watchdog);
 	kdx_touch_last_jiffies = jiffies;
@@ -2113,11 +2237,7 @@ static void __exit kdx_exit(void)
 		input_unregister_handler(&kdx_touch_handler);
 		kdx_touch_handler_registered = false;
 	}
-	if (kdx_device)
-		device_destroy(kdx_class, MKDEV(kdx_major, 0));
-	if (kdx_class)
-		class_destroy(kdx_class);
-	unregister_chrdev(kdx_major, KDX_DEV_NAME);
+	misc_deregister(&kdx_misc);
 }
 
 late_initcall(kdx_init);

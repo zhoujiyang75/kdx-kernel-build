@@ -16,6 +16,7 @@
 #define KDX_FLAG_AI      0x01u
 #define KDX_FLAG_DEAD    0x02u
 #define KDX_FLAG_LOCAL   0x04u
+#define KDX_FLAG_SMOKE   0x08u
 
 struct kdx_ent {
     __u64 actor;
@@ -182,6 +183,13 @@ struct kdx_bone_frame {
     struct kdx_bone_ent ent[KDX_MAX_BONE_ENT];
 };
 
+struct kdx_auth_req {
+    __u64 challenge;
+    __u64 response;
+    __u32 version;
+    __u32 pad;
+};
+
 #define KDX_IOC_MAGIC    0x9d
 #define KDX_SET_TARGET   _IOW(KDX_IOC_MAGIC, 1, struct kdx_target)
 #define KDX_DISCOVER     _IOR(KDX_IOC_MAGIC, 2, struct kdx_world)
@@ -194,5 +202,6 @@ struct kdx_bone_frame {
 #define KDX_BONE_NAMES   _IOWR(KDX_IOC_MAGIC, 10, struct kdx_bone_names_req)
 #define KDX_TOUCH        _IOW(KDX_IOC_MAGIC, 11, struct kdx_touch_req)
 #define KDX_TOUCH_POINTS _IOR(KDX_IOC_MAGIC, 12, struct kdx_touch_points)
+#define KDX_AUTH         _IOWR(KDX_IOC_MAGIC, 13, struct kdx_auth_req)
 
 #endif /* KDX_DIAG_UAPI_H */
