@@ -132,6 +132,7 @@ static u64 kdx_pl;
 static u32 kdx_real_touch_count;
 static u32 kdx_real_x;
 static u32 kdx_real_y;
+static bool kdx_real_touch;
 static u64 kdx_gs;
 static s32 kdx_lteam = -1;
 
@@ -1039,7 +1040,6 @@ static bool kdx_touch_down;
 static bool kdx_touch_handler_registered;
 static bool kdx_touch_active;
 static atomic_t kdx_touch_injecting = ATOMIC_INIT(0);
-static bool kdx_real_touch;
 static bool kdx_btn_down;
 static bool kdx_tool_down;
 static int kdx_last_rawx = -1;
