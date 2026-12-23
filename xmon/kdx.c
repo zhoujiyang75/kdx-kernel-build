@@ -34,6 +34,7 @@
 #include <linux/input/mt.h>
 #include <linux/bitops.h>
 #include <linux/workqueue.h>
+#include <linux/rculist.h>
 
 #include "kdx.h"
 
@@ -545,9 +546,9 @@ static int kdx_fill_frame(struct task_struct *t, struct kdx_frame *fr)
 	/* Keep the device-wide BTN_TOUCH state in the poll header.  A held finger
 	 * can remain stationary for several frames without another slot event; the
 	 * slot count is then briefly zero even though BTN_TOUCH is still down. */
-	fr->real_touch = kdx_real_touch ? 1 : 0;
-	fr->real_x = kdx_real_x;
-	fr->real_y = kdx_real_y;
+	fr->real_touch = READ_ONCE(kdx_real_touch) ? 1 : 0;
+	fr->real_x = READ_ONCE(kdx_real_x);
+	fr->real_y = READ_ONCE(kdx_real_y);
 	return 0;
 }
 
@@ -1023,9 +1024,11 @@ bone_map_ready:
 /* ------------------------- touchscreen injection ------------------------- */
 
 /*
- * Register a passive input handler so we can obtain an input_handle for the
- * real touchscreen.  Injected events go through the existing input device and
- * Android InputReader; no new /dev/input node is created.
+ * Register a passive input handler with a filter so we observe real hardware
+ * touches, suppress spurious BTN_TOUCH UP while synthetic touch is held, and
+ * deliver synthetic slot events directly to open handles (e.g. evdev) under
+ * dev->event_lock without touching dev->mt->slots[] (which the hardware driver's
+ * input_mt_sync_frame() would otherwise kill on the very next scan frame).
  */
 static DEFINE_MUTEX(kdx_touch_lock);
 static struct input_handle *kdx_touch_handle;
@@ -1038,14 +1041,18 @@ static bool kdx_touch_active;
 static atomic_t kdx_touch_injecting = ATOMIC_INIT(0);
 static bool kdx_real_touch;
 static bool kdx_btn_down;
-/* BTN_TOUCH is a device-wide key.  A real finger can therefore emit an UP
- * while our synthetic slot is still active; the next move must start a fresh
- * tracking stream so Android does not discard the synthetic pointer. */
-static bool kdx_touch_needs_reanchor;
-static bool kdx_real_slot_active[10];
-static int kdx_real_slot_x[10];
-static int kdx_real_slot_y[10];
+static bool kdx_tool_down;
+static int kdx_last_rawx = -1;
+static int kdx_last_rawy = -1;
+static bool kdx_real_slot_active[KDX_MAX_TOUCH_POINTS];
+static int kdx_real_slot_x[KDX_MAX_TOUCH_POINTS];
+static int kdx_real_slot_y[KDX_MAX_TOUCH_POINTS];
+static u32 kdx_real_slot_tid[KDX_MAX_TOUCH_POINTS];
 static int kdx_real_cur_slot;
+static bool kdx_pub_slot_active[KDX_MAX_TOUCH_POINTS];
+static int kdx_pub_slot_x[KDX_MAX_TOUCH_POINTS];
+static int kdx_pub_slot_y[KDX_MAX_TOUCH_POINTS];
+static u32 kdx_pub_slot_tid[KDX_MAX_TOUCH_POINTS];
 
 static bool kdx_is_touchscreen(struct input_dev *dev)
 {
@@ -1073,6 +1080,7 @@ static int kdx_touch_connect(struct input_handler *handler,
 			     const struct input_device_id *id)
 {
 	struct input_handle *h;
+	unsigned long flags;
 	int err;
 
 	if (!kdx_is_touchscreen(dev))
@@ -1104,33 +1112,51 @@ static int kdx_touch_connect(struct input_handler *handler,
 		mutex_unlock(&kdx_touch_lock);
 		return err;
 	}
+	spin_lock_irqsave(&dev->event_lock, flags);
 	kdx_touch_handle = h;
 	kdx_touch_dev = dev;
 	kdx_touch_down = false;
 	kdx_touch_slot = -1;
-	kdx_touch_needs_reanchor = false;
 	kdx_real_touch = false;
 	kdx_btn_down = false;
+	kdx_tool_down = false;
+	kdx_last_rawx = -1;
+	kdx_last_rawy = -1;
 	kdx_real_touch_count = 0;
-	kdx_real_cur_slot = 0;
+	kdx_real_cur_slot = (dev->mt && dev->mt->slot >= 0 &&
+			     dev->mt->slot < KDX_MAX_TOUCH_POINTS) ? dev->mt->slot : 0;
 	memset(kdx_real_slot_active, 0, sizeof(kdx_real_slot_active));
+	memset(kdx_real_slot_tid, 0, sizeof(kdx_real_slot_tid));
+	memset(kdx_pub_slot_active, 0, sizeof(kdx_pub_slot_active));
+	memset(kdx_pub_slot_tid, 0, sizeof(kdx_pub_slot_tid));
+	spin_unlock_irqrestore(&dev->event_lock, flags);
 	mutex_unlock(&kdx_touch_lock);
 	return 0;
 }
 
 static void kdx_touch_disconnect(struct input_handle *handle)
 {
+	struct input_dev *dev = handle->dev;
+	unsigned long flags;
+
 	mutex_lock(&kdx_touch_lock);
 	if (kdx_touch_handle == handle) {
+		spin_lock_irqsave(&dev->event_lock, flags);
 		kdx_touch_handle = NULL;
 		kdx_touch_dev = NULL;
 		kdx_touch_down = false;
 		kdx_touch_slot = -1;
-		kdx_touch_needs_reanchor = false;
 		kdx_real_touch = false;
 		kdx_btn_down = false;
+		kdx_tool_down = false;
+		kdx_last_rawx = -1;
+		kdx_last_rawy = -1;
 		kdx_real_touch_count = 0;
 		memset(kdx_real_slot_active, 0, sizeof(kdx_real_slot_active));
+		memset(kdx_real_slot_tid, 0, sizeof(kdx_real_slot_tid));
+		memset(kdx_pub_slot_active, 0, sizeof(kdx_pub_slot_active));
+		memset(kdx_pub_slot_tid, 0, sizeof(kdx_pub_slot_tid));
+		spin_unlock_irqrestore(&dev->event_lock, flags);
 	}
 	mutex_unlock(&kdx_touch_lock);
 	input_close_device(handle);
@@ -1149,29 +1175,64 @@ static const struct input_device_id kdx_touch_ids[] = {
 	{ },
 };
 
-/* Observe real hardware touch state so synthetic BTN_TOUCH never lifts a real finger. */
-static void kdx_touch_event(struct input_handle *handle, unsigned int type,
-			    unsigned int code, int value)
+/*
+ * Filter runs under dev->event_lock before evdev in dev->h_list.
+ * Tracks true hardware slots and keeps BTN_TOUCH / BTN_TOOL_FINGER asserted
+ * while synthetic touch is active, even when all physical fingers lift.
+ */
+static bool kdx_touch_filter(struct input_handle *handle, unsigned int type,
+			     unsigned int code, int value)
 {
 	struct input_dev *dev = handle->dev;
 	int i;
 
 	if (atomic_read(&kdx_touch_injecting))
-		return;
+		return false;
+
 	if (type == EV_KEY && code == BTN_TOUCH) {
-		if (!value && kdx_touch_down)
-			kdx_touch_needs_reanchor = true;
-		kdx_real_touch = value != 0;
-		kdx_btn_down = value != 0;
-	} else if (type == EV_ABS) {
+		kdx_real_touch = (value != 0);
+		if (value == 0) {
+			if (kdx_touch_down) {
+				kdx_btn_down = true;
+				return true;
+			}
+			kdx_btn_down = false;
+			return false;
+		}
+		if (kdx_btn_down)
+			return true;
+		kdx_btn_down = true;
+		return false;
+	}
+
+	if (type == EV_KEY && code == BTN_TOOL_FINGER) {
+		if (value == 0) {
+			if (kdx_touch_down)
+				return true;
+			kdx_tool_down = false;
+			return false;
+		}
+		if (kdx_tool_down)
+			return true;
+		kdx_tool_down = true;
+		return false;
+	}
+
+	if (type == EV_ABS) {
 		int slot = kdx_real_cur_slot;
 
-		if (slot < 0 || slot > 9)
+		if (slot < 0 || slot >= KDX_MAX_TOUCH_POINTS)
 			slot = 0;
 		if (code == ABS_MT_SLOT) {
-			kdx_real_cur_slot = value >= 0 && value <= 9 ? value : 0;
+			kdx_real_cur_slot = (value >= 0 && value < KDX_MAX_TOUCH_POINTS) ? value : 0;
 		} else if (code == ABS_MT_TRACKING_ID) {
-			kdx_real_slot_active[slot] = value >= 0;
+			if (value >= 0) {
+				kdx_real_slot_active[slot] = true;
+				kdx_real_slot_tid[slot] = (u32)value;
+			} else {
+				kdx_real_slot_active[slot] = false;
+				kdx_real_slot_tid[slot] = 0;
+			}
 		} else if (code == ABS_MT_POSITION_X) {
 			kdx_real_slot_x[slot] = value;
 		} else if (code == ABS_MT_POSITION_Y) {
@@ -1181,36 +1242,62 @@ static void kdx_touch_event(struct input_handle *handle, unsigned int type,
 		int first = -1;
 		u32 cnt = 0;
 
-		for (i = 0; i < 10; i++) {
-			if (kdx_real_slot_active[i]) {
+		for (i = 0; i < KDX_MAX_TOUCH_POINTS; i++) {
+			if (dev && dev->mt && i < dev->mt->num_slots) {
+				bool act = input_mt_is_active(&dev->mt->slots[i]);
+
+				kdx_real_slot_active[i] = act;
+				if (act) {
+					kdx_real_slot_tid[i] = (u32)input_mt_get_value(&dev->mt->slots[i], ABS_MT_TRACKING_ID);
+					kdx_real_slot_x[i] = input_mt_get_value(&dev->mt->slots[i], ABS_MT_POSITION_X);
+					kdx_real_slot_y[i] = input_mt_get_value(&dev->mt->slots[i], ABS_MT_POSITION_Y);
+				} else {
+					kdx_real_slot_tid[i] = 0;
+				}
+			}
+			kdx_pub_slot_active[i] = kdx_real_slot_active[i];
+			kdx_pub_slot_x[i] = kdx_real_slot_x[i];
+			kdx_pub_slot_y[i] = kdx_real_slot_y[i];
+			kdx_pub_slot_tid[i] = kdx_real_slot_tid[i];
+			if (kdx_pub_slot_active[i]) {
 				if (first < 0)
 					first = i;
 				cnt++;
 			}
 		}
-		kdx_real_touch_count = cnt;
+		WRITE_ONCE(kdx_real_touch, cnt > 0);
+		WRITE_ONCE(kdx_real_touch_count, cnt);
 		if (first >= 0 && dev) {
 			int maxx = input_abs_get_max(dev, ABS_MT_POSITION_X);
 			int maxy = input_abs_get_max(dev, ABS_MT_POSITION_Y);
 			int minx = input_abs_get_min(dev, ABS_MT_POSITION_X);
 			int miny = input_abs_get_min(dev, ABS_MT_POSITION_Y);
-			u32 rx = (u32)(kdx_real_slot_x[first] - minx);
-			u32 ry = (u32)(kdx_real_slot_y[first] - miny);
+			int rx_i = kdx_pub_slot_x[first] - minx;
+			int ry_i = kdx_pub_slot_y[first] - miny;
+			u32 rx = rx_i > 0 ? (u32)rx_i : 0u;
+			u32 ry = ry_i > 0 ? (u32)ry_i : 0u;
 
-			if (maxx > minx)
-				kdx_real_x = (u32)(((u64)rx * 65535ULL) /
-						   (u64)(maxx - minx));
-			if (maxy > miny)
-				kdx_real_y = (u32)(((u64)ry * 65535ULL) /
-						   (u64)(maxy - miny));
+			if (maxx > minx) {
+				if (rx > (u32)(maxx - minx))
+					rx = (u32)(maxx - minx);
+				WRITE_ONCE(kdx_real_x, (u32)(((u64)rx * 65535ULL) /
+							      (u64)(maxx - minx)));
+			}
+			if (maxy > miny) {
+				if (ry > (u32)(maxy - miny))
+					ry = (u32)(maxy - miny);
+				WRITE_ONCE(kdx_real_y, (u32)(((u64)ry * 65535ULL) /
+							      (u64)(maxy - miny)));
+			}
 		}
 	}
+	return false;
 }
 
 static struct input_handler kdx_touch_handler = {
 	.connect = kdx_touch_connect,
 	.disconnect = kdx_touch_disconnect,
-	.event = kdx_touch_event,
+	.filter = kdx_touch_filter,
 	.name = "kdx_touch",
 	.id_table = kdx_touch_ids,
 };
@@ -1260,9 +1347,6 @@ static int kdx_touch_map_xy(struct input_dev *dev, u32 x, u32 y, u32 rotation,
 	return 0;
 }
 
-/* Pick a slot that is not occupied by a real finger.  The old implementation
- * always used the last slot, which aliases a real finger when that slot is in
- * use and makes the synthetic pointer disappear from Android's slot state. */
 static int kdx_touch_pick_slot(struct input_dev *dev)
 {
 	int max_slot = 0;
@@ -1273,8 +1357,8 @@ static int kdx_touch_pick_slot(struct input_dev *dev)
 		max_slot = input_abs_get_max(dev, ABS_MT_SLOT);
 		if (max_slot < 0)
 			max_slot = 0;
-		if (max_slot > 9)
-			max_slot = 9;
+		if (max_slot >= KDX_MAX_TOUCH_POINTS)
+			max_slot = KDX_MAX_TOUCH_POINTS - 1;
 	}
 	for (i = max_slot; i >= 0; i--) {
 		if (!kdx_real_slot_active[i]) {
@@ -1283,136 +1367,243 @@ static int kdx_touch_pick_slot(struct input_dev *dev)
 			current_free = i;
 		}
 	}
-	if (current_free >= 0)
-		return current_free;
-	/* All slots are occupied.  There is no perfect choice, but preserving the
-	 * previous behaviour is preferable to dropping the request entirely. */
-	return max_slot;
+	return current_free;
 }
+
+static void kdx_deliver_events(struct input_handle *h,
+			       const struct input_value *vals,
+			       unsigned int count)
+{
+	struct input_dev *dev = h->dev;
+	struct input_handle *grab, *other;
+	unsigned int i;
+
+	rcu_read_lock();
+	grab = rcu_dereference(dev->grab);
+	if (grab) {
+		if (grab != h && grab->open) {
+			if (grab->handler->events)
+				grab->handler->events(grab, vals, count);
+			else if (grab->handler->event)
+				for (i = 0; i < count; i++)
+					grab->handler->event(grab, vals[i].type,
+							     vals[i].code, vals[i].value);
+		}
+	} else {
+		list_for_each_entry_rcu(other, &dev->h_list, d_node) {
+			if (other == h || !other->open)
+				continue;
+			if (other->handler->events)
+				other->handler->events(other, vals, count);
+			else if (other->handler->event)
+				for (i = 0; i < count; i++)
+					other->handler->event(other, vals[i].type,
+							      vals[i].code, vals[i].value);
+		}
+	}
+	rcu_read_unlock();
+}
+
+#define KDX_PUSH_VAL(t, c, v) do {				\
+	if (n < ARRAY_SIZE(vals)) {				\
+		vals[n].type = (__u16)(t);			\
+		vals[n].code = (__u16)(c);			\
+		vals[n].value = (__s32)(v);			\
+		n++;						\
+	}							\
+} while (0)
 
 static void kdx_touch_emit(struct input_handle *h, u32 action, u32 x, u32 y,
 			   u32 rotation)
 {
 	struct input_dev *dev = h->dev;
+	struct input_value vals[16];
+	unsigned long flags;
 	int rawx = 0, rawy = 0;
-	int pressure_max;
+	int hw_slot = 0;
+	int tries;
+	unsigned int n = 0;
+
+	if (action == 1 || action == 2) {
+		if (kdx_touch_map_xy(dev, x, y, rotation, &rawx, &rawy))
+			return;
+	}
+
+	for (tries = 0; tries < 25; tries++) {
+		spin_lock_irqsave(&dev->event_lock, flags);
+		if (dev->num_vals == 0)
+			break;
+		spin_unlock_irqrestore(&dev->event_lock, flags);
+		udelay(5);
+	}
+	if (tries == 25)
+		spin_lock_irqsave(&dev->event_lock, flags);
 
 	atomic_set(&kdx_touch_injecting, 1);
+	if (dev->mt && dev->mt->slot >= 0 && dev->mt->slot < KDX_MAX_TOUCH_POINTS)
+		hw_slot = dev->mt->slot;
+	else if (kdx_real_cur_slot >= 0 && kdx_real_cur_slot < KDX_MAX_TOUCH_POINTS)
+		hw_slot = kdx_real_cur_slot;
+
 	if (action == 1) {
 		int slot;
 
-		if (kdx_touch_down && kdx_touch_slot >= 0) {
-			input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
-			input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
+		if (kdx_touch_down && kdx_touch_slot >= 0 &&
+		    !kdx_real_slot_active[kdx_touch_slot]) {
+			if (hw_slot != kdx_touch_slot)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_TRACKING_ID, -1);
 			if (!kdx_real_touch) {
-				input_inject_event(h, EV_KEY, BTN_TOUCH, 0);
-				input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 0);
-				kdx_btn_down = false;
+				if (kdx_btn_down) {
+					KDX_PUSH_VAL(EV_KEY, BTN_TOUCH, 0);
+					kdx_btn_down = false;
+				}
+				if (kdx_tool_down) {
+					KDX_PUSH_VAL(EV_KEY, BTN_TOOL_FINGER, 0);
+					kdx_tool_down = false;
+				}
 			}
-			input_inject_event(h, EV_SYN, SYN_REPORT, 0);
+			if (hw_slot != kdx_touch_slot)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, hw_slot);
+			KDX_PUSH_VAL(EV_SYN, SYN_REPORT, 0);
+			kdx_deliver_events(h, vals, n);
+			n = 0;
 			kdx_touch_down = false;
 		}
-		if (kdx_touch_map_xy(dev, x, y, rotation, &rawx, &rawy))
-			goto out;
 		slot = kdx_touch_pick_slot(dev);
+		if (slot < 0)
+			goto out;
 		kdx_touch_slot = slot;
-		kdx_touch_needs_reanchor = false;
 		kdx_touch_tracking++;
 		if (kdx_touch_tracking > 32000 || kdx_touch_tracking < 20000)
 			kdx_touch_tracking = 20000;
-		input_inject_event(h, EV_ABS, ABS_MT_SLOT, slot);
-		input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, kdx_touch_tracking);
-		input_inject_event(h, EV_ABS, ABS_MT_POSITION_X, rawx);
-		input_inject_event(h, EV_ABS, ABS_MT_POSITION_Y, rawy);
-		pressure_max = test_bit(ABS_MT_PRESSURE, dev->absbit) ?
-			input_abs_get_max(dev, ABS_MT_PRESSURE) : 0;
-		if (pressure_max > 0)
-			input_inject_event(h, EV_ABS, ABS_MT_PRESSURE,
-					   pressure_max / 2 > 0 ? pressure_max / 2 : pressure_max);
+		if (hw_slot != slot)
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, slot);
+		KDX_PUSH_VAL(EV_ABS, ABS_MT_TRACKING_ID, kdx_touch_tracking);
+		KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_X, rawx);
+		KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_Y, rawy);
+		if (test_bit(ABS_MT_PRESSURE, dev->absbit)) {
+			int pressure_max = input_abs_get_max(dev, ABS_MT_PRESSURE);
+
+			if (pressure_max > 0)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_PRESSURE,
+					     pressure_max / 2 > 0 ? pressure_max / 2 : pressure_max);
+		}
 		if (test_bit(ABS_MT_TOUCH_MAJOR, dev->absbit)) {
 			int major = input_abs_get_max(dev, ABS_MT_TOUCH_MAJOR);
+
 			if (major > 0)
-				input_inject_event(h, EV_ABS, ABS_MT_TOUCH_MAJOR, major / 8 > 0 ? major / 8 : 1);
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_TOUCH_MAJOR,
+					     major / 16 > 0 ? major / 16 : 1);
 		}
-		/*
-		 * Multi-touch protocol B still needs BTN_TOUCH for Android
-		 * InputReader to classify the pointer as touching rather than
-		 * hovering.  A real finger may already hold BTN_TOUCH; sending
-		 * it again is harmless, and up only clears it when no real
-		 * finger is down.
-		 */
-		input_inject_event(h, EV_KEY, BTN_TOUCH, 1);
-		input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 1);
-		kdx_btn_down = true;
-		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
+		if (!kdx_btn_down) {
+			KDX_PUSH_VAL(EV_KEY, BTN_TOUCH, 1);
+			kdx_btn_down = true;
+		}
+		if (!kdx_tool_down) {
+			KDX_PUSH_VAL(EV_KEY, BTN_TOOL_FINGER, 1);
+			kdx_tool_down = true;
+		}
+		if (hw_slot != slot)
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, hw_slot);
+		KDX_PUSH_VAL(EV_SYN, SYN_REPORT, 0);
+		kdx_deliver_events(h, vals, n);
 		kdx_touch_down = true;
+		kdx_last_rawx = rawx;
+		kdx_last_rawy = rawy;
 		goto out;
 	}
 	if (action == 2) {
 		if (!kdx_touch_down || kdx_touch_slot < 0)
 			goto out;
-		if (kdx_touch_map_xy(dev, x, y, rotation, &rawx, &rawy))
-			goto out;
-		if (kdx_touch_needs_reanchor) {
-			/* Close the old slot in its own report.  A new tracking id and a
-			 * fresh BTN_TOUCH down in the following report re-enter Android's
-			 * gesture stream after a physical finger generated BTN_TOUCH UP. */
-			input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
-			input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
-			input_inject_event(h, EV_SYN, SYN_REPORT, 0);
+		if (kdx_real_slot_active[kdx_touch_slot]) {
+			int slot = kdx_touch_pick_slot(dev);
+
+			if (slot < 0) {
+				kdx_touch_down = false;
+				goto out;
+			}
+			kdx_touch_slot = slot;
 			kdx_touch_tracking++;
 			if (kdx_touch_tracking > 32000 || kdx_touch_tracking < 20000)
 				kdx_touch_tracking = 20000;
-			input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
-			input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, kdx_touch_tracking);
-			input_inject_event(h, EV_ABS, ABS_MT_POSITION_X, rawx);
-			input_inject_event(h, EV_ABS, ABS_MT_POSITION_Y, rawy);
-			pressure_max = test_bit(ABS_MT_PRESSURE, dev->absbit) ?
-				input_abs_get_max(dev, ABS_MT_PRESSURE) : 0;
-			if (pressure_max > 0)
-				input_inject_event(h, EV_ABS, ABS_MT_PRESSURE,
-						   pressure_max / 2 > 0 ? pressure_max / 2 : pressure_max);
-			if (test_bit(ABS_MT_TOUCH_MAJOR, dev->absbit)) {
-				int major = input_abs_get_max(dev, ABS_MT_TOUCH_MAJOR);
-				if (major > 0)
-					input_inject_event(h, EV_ABS, ABS_MT_TOUCH_MAJOR,
-							   major / 8 > 0 ? major / 8 : 1);
-			}
-			input_inject_event(h, EV_KEY, BTN_TOUCH, 1);
-			input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 1);
-			kdx_btn_down = true;
-			kdx_touch_needs_reanchor = false;
-		} else {
-			input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
-			input_inject_event(h, EV_ABS, ABS_MT_POSITION_X, rawx);
-			input_inject_event(h, EV_ABS, ABS_MT_POSITION_Y, rawy);
-			if (!kdx_real_touch && !kdx_btn_down) {
-				/* Re-assert touch if a real finger lifted while we stayed down. */
-				input_inject_event(h, EV_KEY, BTN_TOUCH, 1);
-				input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 1);
+			if (hw_slot != slot)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, slot);
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_TRACKING_ID, kdx_touch_tracking);
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_X, rawx);
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_Y, rawy);
+			if (!kdx_btn_down) {
+				KDX_PUSH_VAL(EV_KEY, BTN_TOUCH, 1);
 				kdx_btn_down = true;
 			}
+			if (!kdx_tool_down) {
+				KDX_PUSH_VAL(EV_KEY, BTN_TOOL_FINGER, 1);
+				kdx_tool_down = true;
+			}
+			if (hw_slot != slot)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, hw_slot);
+			KDX_PUSH_VAL(EV_SYN, SYN_REPORT, 0);
+			kdx_deliver_events(h, vals, n);
+			kdx_last_rawx = rawx;
+			kdx_last_rawy = rawy;
+			goto out;
 		}
-		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
+		if (rawx == kdx_last_rawx && rawy == kdx_last_rawy &&
+		    kdx_btn_down && kdx_tool_down)
+			goto out;
+		if (hw_slot != kdx_touch_slot)
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
+		if (rawx != kdx_last_rawx)
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_X, rawx);
+		if (rawy != kdx_last_rawy)
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_POSITION_Y, rawy);
+		if (!kdx_btn_down) {
+			KDX_PUSH_VAL(EV_KEY, BTN_TOUCH, 1);
+			kdx_btn_down = true;
+		}
+		if (!kdx_tool_down) {
+			KDX_PUSH_VAL(EV_KEY, BTN_TOOL_FINGER, 1);
+			kdx_tool_down = true;
+		}
+		if (hw_slot != kdx_touch_slot)
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, hw_slot);
+		KDX_PUSH_VAL(EV_SYN, SYN_REPORT, 0);
+		kdx_deliver_events(h, vals, n);
+		kdx_last_rawx = rawx;
+		kdx_last_rawy = rawy;
 		goto out;
 	}
 	if (action == 3) {
 		if (!kdx_touch_down || kdx_touch_slot < 0)
 			goto out;
-		input_inject_event(h, EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
-		input_inject_event(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
-		if (!kdx_real_touch) {
-			input_inject_event(h, EV_KEY, BTN_TOUCH, 0);
-			input_inject_event(h, EV_KEY, BTN_TOOL_FINGER, 0);
-			kdx_btn_down = false;
+		if (!kdx_real_slot_active[kdx_touch_slot]) {
+			if (hw_slot != kdx_touch_slot)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, kdx_touch_slot);
+			KDX_PUSH_VAL(EV_ABS, ABS_MT_TRACKING_ID, -1);
+			if (!kdx_real_touch) {
+				if (kdx_btn_down) {
+					KDX_PUSH_VAL(EV_KEY, BTN_TOUCH, 0);
+					kdx_btn_down = false;
+				}
+				if (kdx_tool_down) {
+					KDX_PUSH_VAL(EV_KEY, BTN_TOOL_FINGER, 0);
+					kdx_tool_down = false;
+				}
+			}
+			if (hw_slot != kdx_touch_slot)
+				KDX_PUSH_VAL(EV_ABS, ABS_MT_SLOT, hw_slot);
+			KDX_PUSH_VAL(EV_SYN, SYN_REPORT, 0);
+			kdx_deliver_events(h, vals, n);
 		}
-		input_inject_event(h, EV_SYN, SYN_REPORT, 0);
 		kdx_touch_down = false;
-		kdx_touch_needs_reanchor = false;
+		kdx_last_rawx = -1;
+		kdx_last_rawy = -1;
 	}
 out:
 	atomic_set(&kdx_touch_injecting, 0);
+	spin_unlock_irqrestore(&dev->event_lock, flags);
 }
+#undef KDX_PUSH_VAL
 
 static struct delayed_work kdx_touch_work;
 static unsigned long kdx_touch_last_jiffies;
@@ -1794,33 +1985,45 @@ static long kdx_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case KDX_TOUCH_POINTS: {
 		struct kdx_touch_points tp;
 		struct input_dev *dev;
+		bool pub_act[KDX_MAX_TOUCH_POINTS];
+		int pub_x[KDX_MAX_TOUCH_POINTS];
+		int pub_y[KDX_MAX_TOUCH_POINTS];
+		u32 pub_tid[KDX_MAX_TOUCH_POINTS];
 		int i;
 
 		memset(&tp, 0, sizeof(tp));
 		mutex_lock(&kdx_touch_lock);
 		dev = kdx_touch_dev;
 		if (dev) {
+			unsigned long flags;
 			int minx = input_abs_get_min(dev, ABS_MT_POSITION_X);
 			int maxx = input_abs_get_max(dev, ABS_MT_POSITION_X);
 			int miny = input_abs_get_min(dev, ABS_MT_POSITION_Y);
 			int maxy = input_abs_get_max(dev, ABS_MT_POSITION_Y);
 
-			for (i = 0; i < 10 && tp.count < KDX_MAX_TOUCH_POINTS; i++) {
+			spin_lock_irqsave(&dev->event_lock, flags);
+			memcpy(pub_act, kdx_pub_slot_active, sizeof(pub_act));
+			memcpy(pub_x, kdx_pub_slot_x, sizeof(pub_x));
+			memcpy(pub_y, kdx_pub_slot_y, sizeof(pub_y));
+			memcpy(pub_tid, kdx_pub_slot_tid, sizeof(pub_tid));
+			spin_unlock_irqrestore(&dev->event_lock, flags);
+
+			for (i = 0; i < KDX_MAX_TOUCH_POINTS && tp.count < KDX_MAX_TOUCH_POINTS; i++) {
 				struct kdx_touch_point *p;
 
-				if (!kdx_real_slot_active[i])
+				if (!pub_act[i])
 					continue;
 				p = &tp.pt[tp.count];
-				p->active = 1;
+				p->active = ((u32)(i + 1) << 16) | (pub_tid[i] & 0xffffu);
 				if (maxx > minx) {
-					int rx = kdx_real_slot_x[i] - minx;
+					int rx = pub_x[i] - minx;
 					if (rx < 0) rx = 0;
 					if (rx > maxx - minx) rx = maxx - minx;
 					p->x = (u32)(((u64)rx * 65535ULL) /
 						      (u64)(maxx - minx));
 				}
 				if (maxy > miny) {
-					int ry = kdx_real_slot_y[i] - miny;
+					int ry = pub_y[i] - miny;
 					if (ry < 0) ry = 0;
 					if (ry > maxy - miny) ry = maxy - miny;
 					p->y = (u32)(((u64)ry * 65535ULL) /
