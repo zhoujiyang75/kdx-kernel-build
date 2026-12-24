@@ -18,6 +18,16 @@
 #define KDX_FLAG_LOCAL   0x04u
 #define KDX_FLAG_SMOKE   0x08u
 
+#define KDX_WPN_NONE     0u
+#define KDX_WPN_AR       1u
+#define KDX_WPN_SMG      2u
+#define KDX_WPN_DMR      3u
+#define KDX_WPN_BOLT     4u
+#define KDX_WPN_SHOTGUN  5u
+#define KDX_WPN_LMG      6u
+#define KDX_WPN_PISTOL   7u
+#define KDX_WPN_UNARMED  8u
+
 struct kdx_ent {
     __u64 actor;
     __u32 player_key;
@@ -41,12 +51,15 @@ struct kdx_cam {
 struct kdx_frame {
     struct kdx_cam cam;
     __u32 count;
-    __u32 pad;
+    __u32 weapon_id;
     __u32 firing;
     __u32 aiming;
     __u32 real_touch;
     __u32 real_x;
     __u32 real_y;
+    __u32 weapon_kind;       /* KDX_WPN_* */
+    __u32 bullet_speed_bits; /* IEEE-754 float cm/s from ShootWeaponEntity, or 0 */
+    __u32 resv;
     struct kdx_ent ent[KDX_MAX_ENT];
 };
 
@@ -102,6 +115,11 @@ struct kdx_offsets {
     __u32 mesh_component_to_world;
     __u32 mesh_skeletal_mesh;
     __u32 skeletal_raw_bone_info;
+    __u32 char_weapon_mgr;
+    __u32 wm_current_weapon;
+    __u32 weapon_shoot_ent;
+    __u32 weapon_id_off;
+    __u32 swe_bullet_speed;
 };
 
 /* Additional world objects collected by KDX_SCAN_EXT.  Coordinates are UE4
@@ -203,5 +221,6 @@ struct kdx_auth_req {
 #define KDX_TOUCH        _IOW(KDX_IOC_MAGIC, 11, struct kdx_touch_req)
 #define KDX_TOUCH_POINTS _IOR(KDX_IOC_MAGIC, 12, struct kdx_touch_points)
 #define KDX_AUTH         _IOWR(KDX_IOC_MAGIC, 13, struct kdx_auth_req)
+#define KDX_GET_OFFSETS  _IOR(KDX_IOC_MAGIC, 14, struct kdx_offsets)
 
 #endif /* KDX_DIAG_UAPI_H */

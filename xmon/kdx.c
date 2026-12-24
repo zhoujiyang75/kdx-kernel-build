@@ -36,6 +36,7 @@
 #include <linux/bitops.h>
 #include <linux/workqueue.h>
 #include <linux/rculist.h>
+#include <linux/elf.h>
 
 #include "kdx.h"
 
@@ -74,6 +75,11 @@ static struct kdx_offsets kdx_ofs = {
 	.mesh_component_to_world = 0x1F0u,
 	.mesh_skeletal_mesh = 0x828u,
 	.skeletal_raw_bone_info = 0x220u,
+	.char_weapon_mgr = 0x3830u,
+	.wm_current_weapon = 0x09B0u,
+	.weapon_shoot_ent = 0x0C98u,
+	.weapon_id_off = 0x0DE8u,
+	.swe_bullet_speed = 0x15D4u,
 };
 
 #define R_GUOBJECTARRAY        ((u64)kdx_ofs.r_guobjects)
@@ -109,6 +115,11 @@ static struct kdx_offsets kdx_ofs = {
 #define MESH_COMPONENT_TO_WORLD (kdx_ofs.mesh_component_to_world)
 #define MESH_SKELETAL_MESH     (kdx_ofs.mesh_skeletal_mesh)
 #define SKELETAL_RAW_BONE_INFO (kdx_ofs.skeletal_raw_bone_info)
+#define CHAR_WEAPON_MGR        (kdx_ofs.char_weapon_mgr)
+#define WM_CURRENT_WEAPON      (kdx_ofs.wm_current_weapon)
+#define WEAPON_SHOOT_ENT       (kdx_ofs.weapon_shoot_ent)
+#define WEAPON_ID_OFF          (kdx_ofs.weapon_id_off)
+#define SWE_BULLET_SPEED       (kdx_ofs.swe_bullet_speed)
 #define FUOBJECT_ITEM_SIZE     0x18
 
 #define KDX_BATCH      256
@@ -210,6 +221,8 @@ static inline bool kdx_ptr(u64 v)
 {
 	return v >= 0x1000000000ULL && v < 0x800000000000ULL;
 }
+
+static bool kdx_icontains(const char *s, const char *needle);
 
 /* ---------------------------- FName resolution --------------------------- */
 static int kdx_fname(struct task_struct *t, u32 idx, char *out, int outsz)
@@ -356,17 +369,223 @@ static void kdx_find_controller(struct task_struct *t, u64 actors, u32 an,
 	}
 }
 
+static bool kdx_check_gnames_ptr(struct task_struct *t, u64 gnames)
+{
+	u64 c0 = 0, e0 = 0, e1 = 0;
+	char n0[8] = {0}, n1[16] = {0};
+
+	if (!kdx_ptr(gnames) || (gnames & 7))
+		return false;
+	if (kdx_u64(t, gnames, &c0) || !kdx_ptr(c0))
+		return false;
+	if (kdx_u64(t, c0, &e0) || !kdx_ptr(e0))
+		return false;
+	if (kdx_u64(t, c0 + 8, &e1) || !kdx_ptr(e1))
+		return false;
+	if (kdx_r(t, e0 + FNAME_ENTRY_STRING, n0, 5) ||
+	    kdx_r(t, e1 + FNAME_ENTRY_STRING, n1, 13))
+		return false;
+	return memcmp(n0, "None\0", 5) == 0 &&
+	       memcmp(n1, "ByteProperty\0", 13) == 0;
+}
+
+static bool kdx_check_guobj_ptr(struct task_struct *t, u64 gu)
+{
+	u64 items = 0;
+	u32 n = 0, slot;
+
+	if (!kdx_ptr(gu) || !kdx_ptr(kdx_gnames))
+		return false;
+	if (kdx_u64(t, gu + FUOBJECT_ITEMS_OFF, &items) || !kdx_ptr(items) ||
+	    (items & 7))
+		return false;
+	if (kdx_u32(t, gu + FUOBJECT_NUM_OFF, &n) || n < 10000u || n > 2000000u)
+		return false;
+	for (slot = 0; slot < 6; slot++) {
+		u64 obj = 0;
+		char cn[48];
+
+		if (kdx_u64(t, items + (u64)slot * FUOBJECT_ITEM_SIZE, &obj) ||
+		    !kdx_ptr(obj))
+			continue;
+		if (!kdx_class_name(t, obj, cn, sizeof(cn)) &&
+		    (strcmp(cn, "Package") == 0 || strcmp(cn, "Class") == 0 ||
+		     strcmp(cn, "ScriptStruct") == 0 || strcmp(cn, "Function") == 0))
+			return true;
+	}
+	return false;
+}
+
+/* Structural auto-calibration across writable ELF .bss segments in case a game
+ * update shifts R_GNAMES / R_GUOBJECTARRAY RVAs. Keeps existing offsets when
+ * valid (0ms fast-path). */
+static void kdx_autocalibrate_globals(struct task_struct *t, u64 base,
+				      bool need_gn, bool need_gu)
+{
+	Elf64_Ehdr eh;
+	Elf64_Phdr *phs;
+	u8 *pg;
+	u16 nph, k;
+
+	if (!kdx_ptr(base) || (!need_gn && !need_gu))
+		return;
+	if (kdx_r(t, base, &eh, sizeof(eh)))
+		return;
+	if (eh.e_ident[0] != 0x7f || eh.e_ident[1] != 'E' ||
+	    eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F' ||
+	    eh.e_type != ET_DYN || eh.e_phnum == 0 || eh.e_phnum > 24)
+		return;
+#ifdef EM_AARCH64
+	if (eh.e_machine != EM_AARCH64)
+		return;
+#endif
+	nph = eh.e_phnum;
+	phs = kcalloc(nph, sizeof(*phs), GFP_KERNEL);
+	pg = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!phs || !pg) {
+		kfree(phs);
+		kfree(pg);
+		return;
+	}
+	if (kdx_r(t, base + eh.e_phoff, phs, nph * sizeof(*phs)))
+		goto out;
+
+	/* Pass 1: find GNames if invalid */
+	for (k = 0; k < nph && need_gn; k++) {
+		u64 bss_s, bss_e, off;
+		u32 step = 0;
+
+		if (phs[k].p_type != PT_LOAD || !(phs[k].p_flags & PF_W))
+			continue;
+		if (phs[k].p_memsz <= phs[k].p_filesz ||
+		    (phs[k].p_memsz - phs[k].p_filesz) < 0x10000ULL)
+			continue;
+		bss_s = ALIGN(phs[k].p_vaddr + phs[k].p_filesz, 8);
+		bss_e = phs[k].p_vaddr + phs[k].p_memsz;
+		if (bss_e - bss_s > (32ULL << 20))
+			bss_e = bss_s + (32ULL << 20);
+		for (off = bss_s; off + 8 <= bss_e && need_gn; off += PAGE_SIZE) {
+			u32 len = (u32)min_t(u64, PAGE_SIZE, bss_e - off);
+			u32 i;
+
+			if (kdx_r(t, base + off, pg, len))
+				continue;
+			for (i = 0; i + 8 <= len; i += 8) {
+				u64 v;
+
+				memcpy(&v, pg + i, 8);
+				if (kdx_ptr(v) && !(v & 0xf) &&
+				    kdx_check_gnames_ptr(t, v)) {
+					kdx_ofs.r_gnames = (u32)(off + i);
+					kdx_gnames = v;
+					need_gn = false;
+					break;
+				}
+			}
+			if ((++step & 31u) == 0)
+				cond_resched();
+		}
+	}
+
+	/* Pass 2: find GUObjectArray if invalid (requires valid kdx_gnames) */
+	if (need_gu && kdx_ptr(kdx_gnames)) {
+		kdx_ccache_clear();
+		for (k = 0; k < nph && need_gu; k++) {
+			u64 bss_s, bss_e, off;
+			u32 step = 0;
+
+			if (phs[k].p_type != PT_LOAD || !(phs[k].p_flags & PF_W))
+				continue;
+			if (phs[k].p_memsz <= phs[k].p_filesz ||
+			    (phs[k].p_memsz - phs[k].p_filesz) < 0x10000ULL)
+				continue;
+			bss_s = ALIGN(phs[k].p_vaddr + phs[k].p_filesz, 8);
+			bss_e = phs[k].p_vaddr + phs[k].p_memsz;
+			if (bss_e - bss_s > (32ULL << 20))
+				bss_e = bss_s + (32ULL << 20);
+			for (off = bss_s; off + 0x40 <= bss_e && need_gu;
+			     off += (PAGE_SIZE - 0x40)) {
+				u32 len = (u32)min_t(u64, PAGE_SIZE, bss_e - off);
+				u32 i;
+
+				if (kdx_r(t, base + off, pg, len))
+					continue;
+				for (i = 0x10u; i + 0x20u <= len; i += 8) {
+					u64 v;
+					u32 num_c, max_c, j, valid_objs = 0;
+					u64 rva_items = off + i;
+
+					if (rva_items < FUOBJECT_ITEMS_OFF)
+						continue;
+					memcpy(&v, pg + i, 8);
+					if (!kdx_ptr(v) || (v & 7))
+						continue;
+					memcpy(&num_c, pg + i - 0x10u, 4);
+					memcpy(&max_c, pg + i - 0x0cu, 4);
+					if (num_c < 50000u || num_c > 2000000u ||
+					    max_c < num_c || max_c > 4000000u)
+						continue;
+					for (j = 0; j < 4; j++) {
+						u64 obj = 0;
+						char cn[48];
+
+						if (!kdx_u64(t, v + (u64)j * FUOBJECT_ITEM_SIZE, &obj) &&
+						    kdx_ptr(obj) &&
+						    !kdx_class_name(t, obj, cn, sizeof(cn)) &&
+						    (strcmp(cn, "Package") == 0 ||
+						     strcmp(cn, "Class") == 0))
+							valid_objs++;
+					}
+					if (valid_objs >= 2) {
+						u32 cand_rva = (u32)(rva_items - FUOBJECT_ITEMS_OFF);
+						u32 post_num = 0;
+
+						kdx_ofs.r_guobjects = cand_rva;
+						if (kdx_u32(t, base + cand_rva + FUOBJECT_NUM_OFF, &post_num) ||
+						    post_num < 10000u || post_num > 2000000u) {
+							if (FUOBJECT_ITEMS_OFF >= 0x10u)
+								kdx_ofs.fuobject_num = FUOBJECT_ITEMS_OFF - 0x10u;
+						}
+						need_gu = false;
+						break;
+					}
+				}
+				if ((++step & 31u) == 0)
+					cond_resched();
+			}
+		}
+	}
+out:
+	kfree(phs);
+	kfree(pg);
+}
+
 static int kdx_discover(struct task_struct *t, u64 base, struct kdx_world *w)
 {
-	u64 gu = base + R_GUOBJECTARRAY;
+	u64 gu;
 	u64 items = 0, gnames = 0;
 	u32 n = 0, i;
 	struct kdx_item *batch;
 	u64 world = 0, pl = 0, gs = 0, actors = 0;
 	u32 an = 0;
+	bool need_gn = false, need_gu = false;
 
 	memset(w, 0, sizeof(*w));
+	kdx_ccache_clear();
 
+	if (kdx_u64(t, base + R_GNAMES, &gnames) ||
+	    !kdx_check_gnames_ptr(t, gnames))
+		need_gn = true;
+	else
+		kdx_gnames = gnames;
+
+	if (need_gn || !kdx_check_guobj_ptr(t, base + R_GUOBJECTARRAY))
+		need_gu = true;
+
+	if (need_gn || need_gu)
+		kdx_autocalibrate_globals(t, base, need_gn, need_gu);
+
+	gu = base + R_GUOBJECTARRAY;
 	if (kdx_u64(t, base + R_GNAMES, &gnames) || !kdx_ptr(gnames))
 		return -EIO;
 	kdx_gnames = gnames;
@@ -444,6 +663,93 @@ static int kdx_discover(struct task_struct *t, u64 base, struct kdx_world *w)
 	return 0;
 }
 
+static u32 kdx_classify_weapon_kind(u32 wid, const char *wcn)
+{
+	u32 fam;
+
+	if (wid >= 101000u && wid < 108000u) {
+		if (wid == 103001u || wid == 103002u || wid == 103003u ||
+		    wid == 103008u || wid == 103011u || wid == 103012u ||
+		    wid == 103015u)
+			return KDX_WPN_BOLT;
+		fam = wid / 1000u;
+		switch (fam) {
+		case 101u: return KDX_WPN_AR;
+		case 102u: return KDX_WPN_SMG;
+		case 103u: return KDX_WPN_DMR;
+		case 104u: return KDX_WPN_SHOTGUN;
+		case 105u: return KDX_WPN_LMG;
+		case 106u: return KDX_WPN_PISTOL;
+		default: break;
+		}
+	}
+	if (wcn && wcn[0]) {
+		if (kdx_icontains(wcn, "ShotGun") || kdx_icontains(wcn, "Shotgun"))
+			return KDX_WPN_SHOTGUN;
+		if (kdx_icontains(wcn, "Sniper")) {
+			if (kdx_icontains(wcn, "Kar98") || kdx_icontains(wcn, "M24") ||
+			    kdx_icontains(wcn, "AWM") || kdx_icontains(wcn, "Mosin") ||
+			    kdx_icontains(wcn, "Win94") || kdx_icontains(wcn, "AMR") ||
+			    kdx_icontains(wcn, "DSR") || kdx_icontains(wcn, "Bolt"))
+				return KDX_WPN_BOLT;
+			return KDX_WPN_DMR;
+		}
+		if (kdx_icontains(wcn, "MachineGun") || kdx_icontains(wcn, "M249") ||
+		    kdx_icontains(wcn, "DP28") || kdx_icontains(wcn, "MG3"))
+			return KDX_WPN_LMG;
+		if (kdx_icontains(wcn, "SubMachine") || kdx_icontains(wcn, "SMG") ||
+		    kdx_icontains(wcn, "UZI") || kdx_icontains(wcn, "UMP") ||
+		    kdx_icontains(wcn, "Vector") || kdx_icontains(wcn, "P90") ||
+		    kdx_icontains(wcn, "Bizon"))
+			return KDX_WPN_SMG;
+		if (kdx_icontains(wcn, "Pistol"))
+			return KDX_WPN_PISTOL;
+		if (kdx_icontains(wcn, "Rifle"))
+			return KDX_WPN_AR;
+	}
+	return KDX_WPN_NONE;
+}
+
+static void kdx_read_weapon(struct task_struct *t, u64 pawn, struct kdx_frame *fr)
+{
+	u64 wm = 0, curw = 0, swe = 0;
+	u32 wid = 0, sp_bits = 0, kind = KDX_WPN_NONE;
+	char wcn[48];
+
+	fr->weapon_id = 0;
+	fr->weapon_kind = KDX_WPN_NONE;
+	fr->bullet_speed_bits = 0;
+	wcn[0] = 0;
+
+	if (!CHAR_WEAPON_MGR || !WM_CURRENT_WEAPON)
+		return;
+	if (kdx_u64(t, pawn + CHAR_WEAPON_MGR, &wm) || !kdx_ptr(wm))
+		return;
+	if (kdx_u64(t, wm + WM_CURRENT_WEAPON, &curw) || !kdx_ptr(curw)) {
+		fr->weapon_kind = KDX_WPN_UNARMED;
+		return;
+	}
+	if (WEAPON_ID_OFF)
+		kdx_u32(t, curw + WEAPON_ID_OFF, &wid);
+	if (WEAPON_SHOOT_ENT &&
+	    !kdx_u64(t, curw + WEAPON_SHOOT_ENT, &swe) && kdx_ptr(swe)) {
+		if (!wid)
+			kdx_u32(t, swe + 0x150u, &wid);
+		if (SWE_BULLET_SPEED &&
+		    !kdx_u32(t, swe + SWE_BULLET_SPEED, &sp_bits)) {
+			/* IEEE-754 positive finite bits: [15000.0f .. 150000.0f] cm/s */
+			if (sp_bits >= 0x466A6000U && sp_bits <= 0x48127C00U)
+				fr->bullet_speed_bits = sp_bits;
+		}
+	}
+	kdx_class_name(t, curw, wcn, sizeof(wcn));
+	kind = kdx_classify_weapon_kind(wid, wcn);
+	if (kind == KDX_WPN_NONE && !kdx_ptr(swe))
+		kind = KDX_WPN_UNARMED;
+	fr->weapon_id = wid;
+	fr->weapon_kind = kind;
+}
+
 static int kdx_fill_frame(struct task_struct *t, struct kdx_frame *fr)
 {
 	u64 actors = 0, ctrl = 0, pawn = 0, pcm = 0;
@@ -466,6 +772,7 @@ static int kdx_fill_frame(struct task_struct *t, struct kdx_frame *fr)
 		/* Weapon state candidates (reference layout: firing +0x14f8, aiming +0x1e30). */
 		kdx_u32(t, pawn + 0x14f8u, &fr->firing);
 		kdx_u32(t, pawn + 0x1e30u, &fr->aiming);
+		kdx_read_weapon(t, pawn, fr);
 	} else {
 		kdx_lteam = -1;
 	}
@@ -1932,6 +2239,16 @@ static long kdx_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		kdx_world = kdx_pl = kdx_gs = 0;
 		kdx_lteam = -1;
 		mutex_unlock(&kdx_lock);
+		return 0;
+	}
+	case KDX_GET_OFFSETS: {
+		struct kdx_offsets o;
+
+		mutex_lock(&kdx_lock);
+		o = kdx_ofs;
+		mutex_unlock(&kdx_lock);
+		if (copy_to_user(u, &o, sizeof(o)))
+			return -EFAULT;
 		return 0;
 	}
 	case KDX_RESET:
