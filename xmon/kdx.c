@@ -786,24 +786,37 @@ struct kdx_skel_cache_ent {
 static struct kdx_skel_cache_ent kdx_skel_cache[KDX_SKEL_CACHE];
 static u32 kdx_skel_next;
 
-static int kdx_build_name_map(struct task_struct *t, u64 info, u32 cnt, u8 *map)
+static int kdx_build_name_map(struct task_struct *t, u64 info, u32 bone_cnt, u32 info_cnt, u8 *map)
 {
 	int pelvis = -1, spine = -1, spine1 = -1, spine2 = -1, neck = -1;
 	int head = -1, headtop = -1;
 	int clav[2] = {-1, -1}, upper[2] = {-1, -1}, fore[2] = {-1, -1};
 	int hand[2] = {-1, -1}, finger[2] = {-1, -1};
 	int thigh[2] = {-1, -1}, calf[2] = {-1, -1}, foot[2] = {-1, -1}, toe[2] = {-1, -1};
-	u32 i, n = cnt < KDX_MAX_BONE_NAMES ? cnt : KDX_MAX_BONE_NAMES;
+	u32 lim = bone_cnt < info_cnt ? bone_cnt : info_cnt;
+	u32 i, n = lim < 140u ? lim : 140u;
 
 	for (i = 0; i < n; i++) {
 		u32 fn = 0;
 		char nm[KDX_BONE_NAME_LEN];
-		bool twist;
 		int side;
 
 		if (kdx_r(t, info + (u64)i * 16, &fn, 4))
 			continue;
 		if (kdx_fname(t, fn, nm, sizeof(nm)))
+			continue;
+
+		if (kdx_icontains(nm, "Twist") || kdx_icontains(nm, "Roll") ||
+		    kdx_icontains(nm, "ik_") || kdx_icontains(nm, "_ik") ||
+		    kdx_icontains(nm, "vb_") || kdx_icontains(nm, "_vb") ||
+		    kdx_icontains(nm, "weapon") || kdx_icontains(nm, "gun") ||
+		    kdx_icontains(nm, "attach") || kdx_icontains(nm, "socket") ||
+		    kdx_icontains(nm, "cloth") || kdx_icontains(nm, "skirt") ||
+		    kdx_icontains(nm, "cape") || kdx_icontains(nm, "backpack") ||
+		    kdx_icontains(nm, "bag") || kdx_icontains(nm, "strap") ||
+		    kdx_icontains(nm, "helmet") || kdx_icontains(nm, "hair") ||
+		    kdx_icontains(nm, "prop") || kdx_icontains(nm, "target") ||
+		    kdx_icontains(nm, "helper") || kdx_icontains(nm, "virtual"))
 			continue;
 
 		if (kdx_icontains(nm, "Pelvis")) { if (pelvis < 0) pelvis = (int)i; continue; }
@@ -815,19 +828,20 @@ static int kdx_build_name_map(struct task_struct *t, u64 info, u32 cnt, u8 *map)
 		if (kdx_icontains(nm, "HeadNub")) { headtop = (int)i; continue; }
 		if (kdx_icontains(nm, "Head")) { if (head < 0) head = (int)i; continue; }
 
-		twist = kdx_icontains(nm, "Twist") || kdx_icontains(nm, "Roll");
-		if (twist)
-			continue;
 		{
 			size_t nl = strlen(nm);
 			char tail = nl ? nm[nl - 1] : 0;
 
 			if (kdx_icontains(nm, "-L-") || kdx_icontains(nm, "Left") ||
-			    kdx_icontains(nm, "_L_") || (nl >= 2 && nm[nl - 2] == '_' &&
+			    kdx_icontains(nm, "_L_") ||
+			    strncmp(nm, "L_", 2) == 0 || strncmp(nm, "l_", 2) == 0 ||
+			    (nl >= 2 && (nm[nl - 2] == '_' || nm[nl - 2] == '-') &&
 			    (tail == 'l' || tail == 'L')))
 				side = 0;
 			else if (kdx_icontains(nm, "-R-") || kdx_icontains(nm, "Right") ||
-				 kdx_icontains(nm, "_R_") || (nl >= 2 && nm[nl - 2] == '_' &&
+				 kdx_icontains(nm, "_R_") ||
+				 strncmp(nm, "R_", 2) == 0 || strncmp(nm, "r_", 2) == 0 ||
+				 (nl >= 2 && (nm[nl - 2] == '_' || nm[nl - 2] == '-') &&
 				 (tail == 'r' || tail == 'R')))
 				side = 1;
 			else
@@ -848,11 +862,8 @@ static int kdx_build_name_map(struct task_struct *t, u64 info, u32 cnt, u8 *map)
 
 	if (pelvis < 0 || spine < 0 || neck < 0 || head < 0)
 		return -1;
-	if (upper[0] < 0 && upper[1] < 0)
-		return -1;
-	if (thigh[0] < 0 && thigh[1] < 0)
-		return -1;
 
+	memset(map, 0xff, KDX_BONE_IDX_COUNT);
 	map[0] = (u8)pelvis;
 	map[1] = (u8)spine;
 	map[2] = (u8)(spine1 >= 0 ? spine1 : spine);
@@ -863,27 +874,19 @@ static int kdx_build_name_map(struct task_struct *t, u64 info, u32 cnt, u8 *map)
 	for (i = 0; i < 2; i++) {
 		u32 b = 7 + i * 5;
 		u32 l = 17 + i * 4;
-		int c = clav[i] >= 0 ? clav[i] : (upper[i] >= 0 ? upper[i] : hand[i]);
-		int u = upper[i] >= 0 ? upper[i] : (hand[i] >= 0 ? hand[i] : c);
-		int f = fore[i] >= 0 ? fore[i] : (hand[i] >= 0 ? hand[i] : u);
-		int h = hand[i] >= 0 ? hand[i] : f;
-		int fg = finger[i] >= 0 ? finger[i] : h;
-		int th = thigh[i] >= 0 ? thigh[i] : (thigh[i ^ 1] >= 0 ? thigh[i ^ 1] : pelvis);
-		int ca = calf[i] >= 0 ? calf[i] : (calf[i ^ 1] >= 0 ? calf[i ^ 1] : th);
-		int fo = foot[i] >= 0 ? foot[i] : (foot[i ^ 1] >= 0 ? foot[i ^ 1] : ca);
-		int to = toe[i] >= 0 ? toe[i] : (toe[i ^ 1] >= 0 ? toe[i ^ 1] : fo);
 
-		if (c < 0 || u < 0 || f < 0 || h < 0 || fg < 0)
-			return -1;
-		map[b + 0] = (u8)c;
-		map[b + 1] = (u8)u;
-		map[b + 2] = (u8)f;
-		map[b + 3] = (u8)h;
-		map[b + 4] = (u8)fg;
-		map[l + 0] = (u8)th;
-		map[l + 1] = (u8)ca;
-		map[l + 2] = (u8)fo;
-		map[l + 3] = (u8)to;
+		/* Never bridge missing limbs across left/right sides or jump missing clavicle straight to hand. */
+		if (clav[i] >= 0) map[b + 0] = (u8)clav[i];
+		else if (upper[i] >= 0) map[b + 0] = (u8)upper[i];
+		if (upper[i] >= 0) map[b + 1] = (u8)upper[i];
+		if (fore[i] >= 0) map[b + 2] = (u8)fore[i];
+		if (hand[i] >= 0) map[b + 3] = (u8)hand[i];
+		if (finger[i] >= 0) map[b + 4] = (u8)finger[i];
+
+		if (thigh[i] >= 0) map[l + 0] = (u8)thigh[i];
+		if (calf[i] >= 0) map[l + 1] = (u8)calf[i];
+		if (foot[i] >= 0) map[l + 2] = (u8)foot[i];
+		if (toe[i] >= 0) map[l + 3] = (u8)toe[i];
 	}
 	return 0;
 }
@@ -906,7 +909,7 @@ static int kdx_scan_bones(struct task_struct *t, struct kdx_bone_frame *bf)
 	if (kdx_u32(t, kdx_pl + LEVEL_AACTORS_NUM, &an) || !an || an > KDX_MAX_ACTORS)
 		return -ENOENT;
 
-	buf = kmalloc(4096, GFP_KERNEL);
+	buf = kmalloc(8192, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
@@ -929,12 +932,10 @@ static int kdx_scan_bones(struct task_struct *t, struct kdx_bone_frame *bf)
 			continue;
 		if (kdx_u64(t, mesh + MESH_BONE_ARRAY, &q) || !kdx_ptr(q))
 			continue;
-		if (kdx_u32(t, mesh + MESH_BONE_ARRAY + 8, &cnt) || cnt < 20 || cnt > 256)
-			continue;
-		if (cnt < 40 || cnt > 80)
+		if (kdx_u32(t, mesh + MESH_BONE_ARRAY + 8, &cnt) || cnt < 24 || cnt > 160)
 			continue;
 		need = cnt * stride;
-		if (need > 4096)
+		if (need > 8192)
 			continue;
 		if (kdx_r(t, q, buf, need))
 			continue;
@@ -949,7 +950,7 @@ static int kdx_scan_bones(struct task_struct *t, struct kdx_bone_frame *bf)
 
 			if (!kdx_u64(t, mesh + MESH_SKELETAL_MESH, &skel) && kdx_ptr(skel) &&
 			    !kdx_u64(t, skel + SKELETAL_RAW_BONE_INFO, &info) && kdx_ptr(info) &&
-			    !kdx_u32(t, skel + SKELETAL_RAW_BONE_INFO + 8, &icnt) && icnt == cnt) {
+			    !kdx_u32(t, skel + SKELETAL_RAW_BONE_INFO + 8, &icnt) && icnt >= 24 && icnt <= 256) {
 				for (ci = 0; ci < KDX_SKEL_CACHE; ci++) {
 					struct kdx_skel_cache_ent *ce = &kdx_skel_cache[ci];
 
@@ -959,7 +960,7 @@ static int kdx_scan_bones(struct task_struct *t, struct kdx_bone_frame *bf)
 						break;
 					}
 				}
-				if (!mapped && kdx_build_name_map(t, info, cnt, map) == 0) {
+				if (!mapped && kdx_build_name_map(t, info, cnt, icnt, map) == 0) {
 					struct kdx_skel_cache_ent *ce = &kdx_skel_cache[kdx_skel_next++ % KDX_SKEL_CACHE];
 
 					ce->skel = skel;
