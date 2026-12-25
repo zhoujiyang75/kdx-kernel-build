@@ -37,6 +37,8 @@
 #include <linux/workqueue.h>
 #include <linux/rculist.h>
 #include <linux/elf.h>
+#include <linux/pgtable.h>
+#include <linux/kasan.h>
 
 #include "kdx.h"
 
@@ -162,14 +164,189 @@ static struct task_struct *kdx_get_task(u32 pid)
 	return t;
 }
 
+static inline bool kdx_pte_attr_normal_ram(u64 val)
+{
+	u64 attr = val & (u64)PTE_ATTRINDX_MASK;
+
+	/* Allow Normal / Normal-Tagged (MTE) DRAM; reject Device/MMIO & NC */
+	return attr == (u64)PTE_ATTRINDX(MT_NORMAL) ||
+	       attr == (u64)PTE_ATTRINDX(MT_NORMAL_TAGGED);
+}
+
+static inline bool kdx_phys_page_readable(phys_addr_t phys)
+{
+	unsigned long pfn = (unsigned long)(phys >> PAGE_SHIFT);
+
+	return phys >= PHYS_OFFSET && pfn_valid(pfn) && pfn_is_map_memory(pfn);
+}
+
+/*
+ * Lockless, zero-fault ARM64 page-table walk + linear-map DRAM copy.
+ * Never acquires mmap_read_lock, never triggers handle_mm_fault() on
+ * unmapped/demand-zero/PROT_NONE guard pages, and never mutates PTEs.
+ */
+static int kdx_read_page_phys(struct mm_struct *mm, unsigned long cur_va,
+			      void *dst, size_t n_left, size_t *step_out)
+{
+	unsigned long flags;
+	pgd_t *pgdp, pgd;
+	p4d_t *p4dp, p4d;
+	pud_t *pudp, pud;
+	pmd_t *pmdp, pmd;
+	pte_t *ptep, pte;
+	phys_addr_t tbl_phys, pte_phys, pa;
+	unsigned long pfn = 0;
+	size_t off, step;
+	void *kaddr;
+	int rc = -EIO;
+
+	rcu_read_lock();
+	local_irq_save(flags);
+
+	if (unlikely(!mm->pgd))
+		goto out;
+
+	pgdp = pgd_offset(mm, cur_va);
+	pgd = READ_ONCE(*pgdp);
+	if (pgd_none(pgd) || !pgd_present(pgd) || unlikely(pgd_leaf(pgd)) ||
+	    unlikely(pgd_bad(pgd)))
+		goto out;
+
+	p4dp = p4d_offset_lockless(pgdp, pgd, cur_va);
+	p4d = READ_ONCE(*p4dp);
+	if (p4d_none(p4d) || !p4d_present(p4d) || unlikely(p4d_leaf(p4d)) ||
+	    unlikely(p4d_bad(p4d)))
+		goto out;
+
+#if CONFIG_PGTABLE_LEVELS > 3
+	tbl_phys = __p4d_to_phys(p4d);
+	if (unlikely(!kdx_phys_page_readable(tbl_phys)))
+		goto out;
+	pudp = (pud_t *)kasan_reset_tag(
+		phys_to_virt(tbl_phys + pud_index(cur_va) * sizeof(pud_t)));
+	if (unlikely(!virt_addr_valid(pudp)))
+		goto out;
+#else
+	pudp = pud_offset_lockless(p4dp, p4d, cur_va);
+#endif
+	pud = READ_ONCE(*pudp);
+	if (pud_none(pud) || !pud_present(pud))
+		goto out;
+#if CONFIG_PGTABLE_LEVELS > 2
+	if (unlikely(pud_leaf(pud))) {
+		if (!pud_valid(pud) || (pud_val(pud) & PTE_PROT_NONE) ||
+		    (!pud_user(pud) && !pud_user_exec(pud)) ||
+		    !kdx_pte_attr_normal_ram(pud_val(pud)))
+			goto out;
+		pfn = pud_pfn(pud) + ((cur_va & ~PUD_MASK) >> PAGE_SHIFT);
+		goto copy_phys;
+	}
+	if (unlikely(pud_bad(pud)))
+		goto out;
+	tbl_phys = pud_page_paddr(pud);
+	if (unlikely(!kdx_phys_page_readable(tbl_phys)))
+		goto out;
+	pmdp = (pmd_t *)kasan_reset_tag(
+		phys_to_virt(tbl_phys + pmd_index(cur_va) * sizeof(pmd_t)));
+	if (unlikely(!virt_addr_valid(pmdp)))
+		goto out;
+#else
+	if (unlikely(pud_leaf(pud) || pud_bad(pud)))
+		goto out;
+	pmdp = pmd_offset_lockless(pudp, pud, cur_va);
+#endif
+	pmd = READ_ONCE(*pmdp);
+	if (pmd_none(pmd) || !pmd_present(pmd) ||
+	    unlikely(pmd_present_invalid(pmd)))
+		goto out;
+	if (unlikely(pmd_leaf(pmd))) {
+		if (!pmd_valid(pmd) || (pmd_val(pmd) & PTE_PROT_NONE) ||
+		    (!pmd_user(pmd) && !pmd_user_exec(pmd)) ||
+		    !kdx_pte_attr_normal_ram(pmd_val(pmd)))
+			goto out;
+		pfn = pmd_pfn(pmd) + ((cur_va & ~PMD_MASK) >> PAGE_SHIFT);
+		goto copy_phys;
+	}
+	if (unlikely(pmd_bad(pmd)))
+		goto out;
+
+	tbl_phys = pmd_page_paddr(pmd);
+	if (unlikely(!kdx_phys_page_readable(tbl_phys)))
+		goto out;
+	pte_phys = tbl_phys + pte_index(cur_va) * sizeof(pte_t);
+	ptep = (pte_t *)kasan_reset_tag(phys_to_virt(pte_phys));
+	if (unlikely(!virt_addr_valid(ptep)))
+		goto out;
+	pte = READ_ONCE(*ptep);
+	if (pte_none(pte) || !pte_present(pte) || !pte_valid(pte) ||
+	    (pte_val(pte) & PTE_PROT_NONE) ||
+	    (!pte_user(pte) && !pte_user_exec(pte)) ||
+	    ((pte_val(pte) & PTE_TYPE_MASK) != PTE_TYPE_PAGE) ||
+	    !kdx_pte_attr_normal_ram(pte_val(pte)))
+		goto out;
+	pfn = pte_pfn(pte);
+
+copy_phys:
+	if (unlikely(pfn < PHYS_PFN_OFFSET || !pfn_valid(pfn) ||
+		     !pfn_is_map_memory(pfn)))
+		goto out;
+	off = cur_va & ~PAGE_MASK;
+	step = min_t(size_t, n_left, PAGE_SIZE - off);
+	pa = ((phys_addr_t)pfn << PAGE_SHIFT) + off;
+	kaddr = kasan_reset_tag(phys_to_virt(pa));
+	if (unlikely(!virt_addr_valid(kaddr)))
+		goto out;
+	if (copy_from_kernel_nofault(dst, kaddr, step) == 0) {
+		*step_out = step;
+		rc = 0;
+	}
+
+out:
+	local_irq_restore(flags);
+	rcu_read_unlock();
+	return rc;
+}
+
+static int kdx_r_mm(struct mm_struct *mm, u64 addr, void *buf, size_t n)
+{
+	unsigned long va;
+	size_t done = 0;
+
+	if (!mm || !addr)
+		return -EIO;
+	if (!n)
+		return 0;
+
+	va = (unsigned long)untagged_addr((unsigned long)addr);
+	if (unlikely(!va || va >= mm->task_size || n > mm->task_size - va))
+		return -EIO;
+
+	while (done < n) {
+		size_t step = 0;
+
+		if (kdx_read_page_phys(mm, va + done, (u8 *)buf + done,
+				       n - done, &step) || !step)
+			return -EIO;
+		done += step;
+	}
+	return 0;
+}
+
 static int kdx_r(struct task_struct *t, u64 addr, void *buf, size_t n)
 {
-	int r;
+	struct mm_struct *mm;
+	int ret;
 
-	if (!addr)
+	if (!t || !addr)
 		return -EIO;
-	r = access_process_vm(t, (unsigned long)addr, buf, (int)n, 0);
-	return r == (int)n ? 0 : -EIO;
+	if (!n)
+		return 0;
+	mm = get_task_mm(t);
+	if (!mm)
+		return -EIO;
+	ret = kdx_r_mm(mm, addr, buf, n);
+	mmput(mm);
+	return ret;
 }
 
 static int kdx_u64(struct task_struct *t, u64 addr, u64 *v)
